@@ -20,6 +20,8 @@ from .delivery_service import (
     ActivityDeliveryService,
 )
 from .message_formatter import (
+    PART_TEXT,
+    MessagePart,
     MessageSettings,
     build_overview_parts,
     build_urgent_dm_groups,
@@ -42,6 +44,13 @@ from .subscription_service import (
     resolve_message_settings,
     resolve_policy,
 )
+from .monthly_card_service import (
+    MonthlyCard,
+    MonthlyCardSettings,
+    build_card_notice,
+    card_entries,
+    tier_for,
+)
 from .urgent_dm_service import (
     UrgentDmSettings,
     UrgentTargetState,
@@ -63,6 +72,7 @@ class PollingSettings:
     retention_days: int = 30
     overview_memo_seconds: int = 300
     urgent_dm: UrgentDmSettings = field(default_factory=UrgentDmSettings)
+    monthly_card: MonthlyCardSettings = field(default_factory=MonthlyCardSettings)
 
 
 @dataclass(slots=True)
@@ -78,6 +88,7 @@ class CycleReport:
     reminders: int = 0
     failures: dict[str, str] = field(default_factory=dict)
     pruned: int = 0
+    monthly_cards: int = 0
 
     @property
     def ok(self) -> bool:
@@ -193,7 +204,9 @@ class ActivityPollingService:
     async def run_cycle(self) -> CycleReport:
         """执行一轮完整的检查。同一时刻只会有一轮在跑。"""
         async with self._cycle_lock:
-            return await self._run_cycle_locked()
+            report = await self._run_cycle_locked()
+            await self._check_monthly_cards(report)
+            return report
 
     async def _run_cycle_locked(self) -> CycleReport:
         report = CycleReport(started_at=datetime.now(GAME_TIMEZONE))
@@ -330,6 +343,80 @@ class ActivityPollingService:
             logger.warning(f"本轮数据源异常: {report.failures}")
         return report
 
+    # ---- 月卡提醒 ----
+
+    async def _check_monthly_cards(self, report: CycleReport) -> None:
+        """检查所有登记的月卡，命中档位就私聊提醒一次。
+
+        月卡是用户自己登记的数字，不依赖任何数据源，所以放在活动轮询之外单独跑：
+        一个只登记了月卡、没订阅任何会话的人，同样要收到提醒。
+        """
+        settings = self.settings.monthly_card
+        if not settings.enabled:
+            return
+        data = await self.subscriptions.get_monthly_cards()
+        if not data:
+            return
+
+        now = datetime.now(GAME_TIMEZONE)
+        today = now.date().isoformat()
+        dirty = False
+        for umo, bucket in list(data.items()):
+            if "FriendMessage" not in umo:
+                # 月卡是私人的事，只走私聊，群里不提醒
+                continue
+            for card in list(bucket.values()):
+                try:
+                    days = card.remaining(now)
+                    if days < 0:
+                        # 已经过期就不再催，记录留着让 /查询月卡 还能看到
+                        continue
+                    tier = tier_for(days, settings.tiers)
+                    if tier is None or card.sent.get(str(tier)) == today:
+                        continue
+                    if not await self._deliver_monthly_card(
+                        umo, card, now, settings
+                    ):
+                        # 发送失败不写状态，下一轮重试
+                        continue
+                    self.subscriptions.put_monthly_card(
+                        data,
+                        umo,
+                        replace(card, sent={**card.sent, str(tier): today}),
+                    )
+                    report.monthly_cards += 1
+                    dirty = True
+                except Exception as exc:
+                    # 一张卡出问题不该拖累其它卡，也不该中断整轮活动检查
+                    logger.warning(
+                        f"月卡提醒失败（{card.name}）: {type(exc).__name__}: {exc}"
+                    )
+        if dirty:
+            await self.subscriptions.save_monthly_cards(data)
+
+    async def _deliver_monthly_card(
+        self,
+        umo: str,
+        card: MonthlyCard,
+        now: datetime,
+        settings: MonthlyCardSettings,
+    ) -> bool:
+        """发一条月卡提醒，底部挂「直接续 1 张」与「自定义张数」。"""
+        text = build_card_notice(card, now)
+        rows: list[Any] = []
+        if self.delivery.supports_button(umo):
+            rows = self.delivery.build_monthly_card_rows(
+                card_entries(card, settings.days)
+            )
+        return await self.delivery.send_parts(
+            umo,
+            [MessagePart(PART_TEXT, text)],
+            replace(self.message_settings, use_forward_node=False),
+            node_name="月卡提醒",
+            forward_title="月卡提醒",
+            extra_rows=rows,
+        )
+
     # ---- 紧急私聊提醒 ----
 
     @staticmethod
@@ -357,6 +444,20 @@ class ActivityPollingService:
                 needed |= subscribed_games
         return needed
 
+    def _ack_one_rows(self, activities: Sequence[Activity], now: datetime) -> list[Any]:
+        """给「一个活动一个按钮」拼数据，按剩余时间从紧到松排。
+
+        只在没走摘要、也没走合并转发的普通提醒里用：那种消息本来就不长，
+        按钮直接贴在活动下面最好找；摘要模式的活动按钮留给「看详情」那一步。
+        """
+        if not activities:
+            return []
+        ordered = sorted(
+            activities,
+            key=lambda item: item.end_time or now,
+        )
+        entries = [(item.name, {"ack_uid": item.uid}) for item in ordered]
+        return self.delivery.build_ack_one_rows(entries)
     @staticmethod
     def _urgent_ack_hint(with_button: bool = False, summary: bool = False) -> str:
         # 挂着按钮时就别再教人打字回 /我已知晓 了：按钮上写得清清楚楚，
@@ -473,6 +574,7 @@ class ActivityPollingService:
                     replace(self.message_settings, use_forward_node=False),
                     node_name=self.message_settings.forward_node_name,
                     ack_button=with_button,
+                    extra_rows=self._ack_one_rows(pending, now) if with_button else (),
                 )
             if not sent:
                 continue

@@ -17,6 +17,8 @@ from .services.delivery_service import (
     DETAIL_ROW_LIMIT,
 )
 from .services.message_formatter import (
+    CARD_BUTTON_MODES,
+    normalize_card_button_mode,
     COVER_MODES,
     DEFAULT_FORWARD_NODE_NAME,
     MARKDOWN_COVER_LIMIT_MAX,
@@ -815,6 +817,16 @@ class ActivityWebUIController:
                 )
             markdown_mode = raw_md
 
+        card_button_mode = normalize_card_button_mode(
+            values.get("card_button_mode", base.card_button_mode)
+        )
+        if "card_button_mode" in values:
+            raw_card = str(values.get("card_button_mode") or "").strip().lower()
+            if raw_card not in CARD_BUTTON_MODES:
+                raise ValueError(
+                    f"带按钮的处理方式只能是 {' / '.join(CARD_BUTTON_MODES)}"
+                )
+
         cover_mode = base.cover_mode
         if "cover_mode" in values:
             raw = str(values.get("cover_mode") or "").strip().lower()
@@ -823,6 +835,10 @@ class ActivityWebUIController:
                 raise ValueError(f"封面形式只能是 {' / '.join(COVER_MODES)}")
 
         overrides: dict[str, Any] = {
+            "render_as_card": self._read_bool(
+                values, "render_as_card", base.render_as_card
+            ),
+            "card_button_mode": card_button_mode,
             "use_forward_node": self._read_bool(
                 values, "use_forward_node", base.use_forward_node
             ),
@@ -1094,6 +1110,8 @@ class ActivityWebUIController:
         block = dict(block) if isinstance(block, dict) else {}
         block.update(
             {
+                "render_as_card": settings.render_as_card,
+                "card_button_mode": settings.card_button_mode,
                 "use_forward_node": settings.use_forward_node,
                 "forward_node_name": settings.forward_node_name,
                 "use_short_names": settings.use_short_names,

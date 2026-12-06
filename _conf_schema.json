@@ -282,6 +282,30 @@
       }
     }
   },
+  "monthly_card": {
+    "description": "月卡提醒",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "启用月卡提醒",
+        "type": "bool",
+        "default": true,
+        "hint": "月卡天数得你自己登记（插件读不到游戏账号）：私聊发 /月卡 原神 1 记一张，到期前会自动私聊提醒，提醒里点按钮就能直接续。"
+      },
+      "tiers": {
+        "description": "提前几天提醒",
+        "type": "string",
+        "default": "3,1,0",
+        "hint": "逗号分隔，单位天，0 表示到期当天。填几个档就提醒几次：填 1 个数（比如 1）= 只在剩 1 天提醒一次，之后彻底静默；填 3,1 = 提醒两次；默认 3,1,0 = 三次。同一档位只响一次，不会天天重复。提前太早反而像催充值。"
+      },
+      "days": {
+        "description": "每张月卡多少天",
+        "type": "int",
+        "default": 30,
+        "hint": "点「已续1张」就加这么多天。市面上的二次元手游基本都是 30 天。"
+      }
+    }
+  },
   "message_format": {
     "description": "消息格式",
     "type": "object",
@@ -314,6 +338,23 @@
           "始终纯文本"
         ],
         "hint": "auto=QQ 官方机器人用 Markdown 排版、其它平台用纯文本；on=所有平台都强制 Markdown；off=关闭。Markdown 模式只用一条消息排版，封面改为链接、不使用合并转发；某些客户端会把 # 和星号原样显示，看到这种情况就关掉。"
+      },
+      "render_as_card": {
+        "description": "把整条消息渲染成一张图",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后这一轮的所有活动（不管几个游戏、多少条）连同封面一起画成一张长图发出去，一条消息搞定：不用刷屏、也不受封面张数限制。开启时 Markdown 排版与合并转发都不生效；Pillow 不可用或渲染失败会自动退回原来的发法。"
+      },
+      "card_button_mode": {
+        "type": "string",
+        "description": "带按钮的消息怎么办（二选一）",
+        "hint": "markdown：不画卡片，改用 Markdown 消息，封面以内嵌链接出现，按钮跟着这条消息一起发。split：卡片画成一张图，按钮另外发一条（QQ 的图片消息不渲染按钮）。",
+        "default": "markdown",
+        "options": [
+          "markdown",
+          "split"
+        ],
+        "visible": true
       },
       "cover_mode": {
         "description": "活动封面处理方式",
@@ -438,6 +479,24 @@
         "type": "string",
         "default": "活动提醒",
         "hint": "合并转发卡片里每条消息前面显示的名字，也用于紧急私聊提醒的标题节点。名字太长会在消息列表里被截断，建议 4 个字以内。已订阅的转发推送节点名仍用游戏简称。"
+      }
+    }
+  },
+  "testing": {
+    "description": "测试指令",
+    "type": "object",
+    "items": {
+      "button_test_command": {
+        "description": "按钮测试指令",
+        "type": "string",
+        "default": "/按钮测试",
+        "hint": "私聊给机器人发这条指令，会收到一条列出所有可点按钮的测试消息（群聊里不响应，免得人人点）。留空则关闭这条指令。"
+      },
+      "card_test_command": {
+        "description": "图片测试指令",
+        "type": "string",
+        "default": "/图片测试",
+        "hint": "私聊发这条指令，会用当前配置真渲染一张卡片发给你（即使卡片模式关着也会渲染），用来检查排版和封面效果。群聊不响应。留空则关闭。"
       }
     }
   }

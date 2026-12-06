@@ -29,6 +29,7 @@ from .reminder_service import (
     normalize_keywords,
     normalize_thresholds,
 )
+from .monthly_card_service import MonthlyCard
 from .urgent_dm_service import (
     TARGET_SETTING_KEYS,
     UrgentTargetState,
@@ -40,6 +41,7 @@ SUBSCRIPTIONS_KEY = "game_event_due_subscriptions_v1"
 NOTIFY_STATE_KEY = "game_event_due_notify_state_v1"
 URGENT_DM_KEY = "game_event_due_urgent_dm_v1"
 BIND_CODE_KEY = "game_event_due_bind_code_v1"
+MONTHLY_CARD_KEY = "game_event_due_monthly_card_v1"
 
 BIND_CODE_TTL_MINUTES = 15
 MAX_BIND_CODES = 50
@@ -748,6 +750,74 @@ class SubscriptionService:
         entry["used"] = True
         return dict(entry)
 
+    # ---- 月卡登记与提醒进度 ----
+
+    async def get_monthly_cards(self) -> dict[str, dict[str, MonthlyCard]]:
+        raw = await self._get_kv(MONTHLY_CARD_KEY, {})
+        return self._normalize_monthly_cards(raw)
+
+    @staticmethod
+    def _normalize_monthly_cards(raw: Any) -> dict[str, dict[str, MonthlyCard]]:
+        """规范化月卡登记：按会话存每个游戏一张卡。"""
+        if not isinstance(raw, dict):
+            return {}
+        cards = raw.get("cards")
+        if not isinstance(cards, dict):
+            return {}
+        result: dict[str, dict[str, MonthlyCard]] = {}
+        for umo, entry in cards.items():
+            key = str(umo or "").strip()
+            if not key or not isinstance(entry, dict):
+                continue
+            bucket: dict[str, MonthlyCard] = {}
+            for game_id, item in entry.items():
+                card = MonthlyCard.from_dict(str(game_id), item)
+                if card is not None:
+                    bucket[str(game_id)] = card
+            if bucket:
+                result[key] = bucket
+        return result
+
+    async def save_monthly_cards(self, data: dict[str, dict[str, MonthlyCard]]) -> None:
+        """整表写回；空会话不落盘，避免越攒越多。"""
+        async with self._lock:
+            await self._put_kv(
+                MONTHLY_CARD_KEY,
+                {
+                    "cards": {
+                        umo: {game_id: card.to_dict() for game_id, card in bucket.items()}
+                        for umo, bucket in data.items()
+                        if bucket
+                    }
+                },
+            )
+
+    @staticmethod
+    def put_monthly_card(
+        data: dict[str, dict[str, MonthlyCard]],
+        umo: str,
+        card: MonthlyCard,
+    ) -> MonthlyCard:
+        """写入（或替换）一张月卡，返回落库的那张。"""
+        bucket = data.setdefault(str(umo), {})
+        bucket[card.game_id] = card
+        return card
+
+    @staticmethod
+    def drop_monthly_card(
+        data: dict[str, dict[str, MonthlyCard]],
+        umo: str,
+        game_id: str,
+    ) -> MonthlyCard | None:
+        """删除一张月卡；会话空了顺手清掉。"""
+        bucket = data.get(str(umo))
+        if not bucket:
+            return None
+        removed = bucket.pop(str(game_id), None)
+        if not bucket:
+            data.pop(str(umo), None)
+        return removed
+
     # ---- 紧急私聊提醒的目标与状态 ----
 
     async def get_urgent_dm(self) -> dict[str, dict[str, Any]]:
@@ -940,6 +1010,85 @@ class SubscriptionService:
                 payload["end"] = end_value
             bucket[uid] = payload
             acked.append(name or uid)
+        return acked
+
+    @staticmethod
+    def _mark_acked_entry(
+        bucket: dict[str, Any],
+        uid: str,
+        raw: dict[str, Any],
+        now: datetime,
+    ) -> str:
+        """把一条记录标记为已知晓，返回回执里要显示的活动名。"""
+        state = UrgentTargetState.from_dict(raw)
+        mark_acked(state, now)
+        payload = state.to_dict()
+        payload["name"] = str(raw.get("name") or "")
+        end_value = raw.get("end")
+        if isinstance(end_value, str) and end_value:
+            payload["end"] = end_value
+        bucket[uid] = payload
+        return payload["name"] or uid
+
+    @staticmethod
+    def ack_urgent_uids(
+        data: dict[str, dict[str, Any]],
+        umo: str,
+        now: datetime,
+        uids: Sequence[str],
+    ) -> list[str]:
+        """按活动 uid 精确确认，返回被确认的活动名。
+
+        「别再催这个」按钮走这里：只停用户点名的那个活动，同一批里的其它活动
+        照常提醒。uid 本身是活动的稳定标识，比按名字匹配可靠（同名活动不少）。
+        """
+        wanted = {str(uid) for uid in uids if str(uid)}
+        if not wanted:
+            return []
+        entry = data.get(umo)
+        bucket = entry.get("activities") if isinstance(entry, dict) else None
+        if not isinstance(bucket, dict):
+            return []
+
+        acked: list[str] = []
+        for uid in wanted:
+            raw = bucket.get(uid)
+            if not isinstance(raw, dict):
+                continue
+            if UrgentTargetState.from_dict(raw).acked:
+                continue
+            acked.append(SubscriptionService._mark_acked_entry(bucket, uid, raw, now))
+        return acked
+
+    @staticmethod
+    def ack_urgent_games(
+        data: dict[str, dict[str, Any]],
+        umo: str,
+        now: datetime,
+        game_ids: Sequence[str],
+    ) -> list[str]:
+        """按游戏确认它名下所有还在催的活动，返回被确认的活动名。
+
+        「这个游戏都别催了」按钮走这里；uid 的前缀就是 game_id（见各数据源），
+        所以不用额外存一列。
+        """
+        wanted = {str(game).strip() for game in game_ids if str(game).strip()}
+        if not wanted:
+            return []
+        entry = data.get(umo)
+        bucket = entry.get("activities") if isinstance(entry, dict) else None
+        if not isinstance(bucket, dict):
+            return []
+
+        acked: list[str] = []
+        for uid, raw in list(bucket.items()):
+            if not isinstance(raw, dict):
+                continue
+            if str(uid).split("|", 1)[0] not in wanted:
+                continue
+            if UrgentTargetState.from_dict(raw).acked:
+                continue
+            acked.append(SubscriptionService._mark_acked_entry(bucket, uid, raw, now))
         return acked
 
     @staticmethod

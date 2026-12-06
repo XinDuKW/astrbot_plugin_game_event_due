@@ -187,6 +187,33 @@ def build_template_preview(
         block = _preview_activity(item, now, settings, include_remaining=False)
         nodes.append({"name": node_name, "lines": block["lines"], "image": block["image"]})
 
+    header = f"🎮 {display_game_name(game, settings)} · 当前活动"
+    title_text = build_overview_title(game, activities, now, settings)
+
+    # 「原文」标签页：把要发出去的东西逐段摊开，而不是画成 QQ 气泡。渲染过的
+    # 样子永远跟客户端有偏差，验收时得能看见段类型、顺序和真实文本。
+    raw_plain: list[dict[str, Any]] = [{"type": "text", "text": header}]
+    for section in sections:
+        if section["kind"] == "activity":
+            raw_plain.append(
+                {"type": "text", "text": "\n".join(section["lines"])}
+            )
+            if section["image"]:
+                raw_plain.append({"type": "image", "text": section["image"]})
+            continue
+        raw_plain.append({"type": "text", "text": section["text"]})
+
+    raw_forward: list[dict[str, Any]] = [
+        {"name": node_name, "segments": [{"type": "text", "text": title_text}]}
+    ]
+    for node in nodes:
+        segments: list[dict[str, Any]] = [
+            {"type": "text", "text": "\n".join(node["lines"])}
+        ]
+        if node["image"]:
+            segments.append({"type": "image", "text": node["image"]})
+        raw_forward.append({"name": node["name"], "segments": segments})
+
     return {
         "game_id": game.game_id,
         "game_name": display_game_name(game, settings),
@@ -194,15 +221,20 @@ def build_template_preview(
         "count": len(activities),
         "sender": {"name": sender_name, "avatar": "logo.png"},
         "plain": {
-            "header": f"🎮 {display_game_name(game, settings)} · 当前活动",
+            "header": header,
             "sections": sections,
         },
         "markdown": {"text": markdown_text},
+        "raw": {
+            "plain": raw_plain,
+            "markdown": [{"type": "markdown", "text": markdown_text}],
+            "forward": raw_forward,
+        },
         "forward": {
             "card_title": FORWARD_CARD_TITLE,
             "title_node": {
                 "name": node_name,
-                "lines": [build_overview_title(game, activities, now, settings)],
+                "lines": [title_text],
             },
             "nodes": nodes,
             "footer": f"查看 {len(nodes) + 1} 条转发消息",
@@ -297,6 +329,7 @@ def build_urgent_preview(
             "games": [],
             "plain_lines": [],
             "markdown_lines": [],
+            "raw": {"plain": [], "markdown": [], "forward": []},
         }
 
     headline = build_urgent_dm_headline(groups)
@@ -357,10 +390,47 @@ def build_urgent_preview(
         )
     ).split("\n")
 
+    # 「原文」标签页：跟主模板一样把真正要发的东西摊开。走了摘要分支时，
+    # 真实投递里逐条详情并不存在，所以原文也只能给摘要 + 按钮。
+    raw_plain: list[dict[str, Any]] = [{"type": "text", "text": headline}]
+    if use_summary:
+        for line in summary_lines:
+            raw_plain.append({"type": "text", "text": line})
+        labels = [label for label in detail_buttons if label]
+        if ack_button:
+            labels.append(ack_label)
+        if labels:
+            raw_plain.append({"type": "buttons", "text": " ｜ ".join(labels)})
+    else:
+        if summary:
+            raw_plain.append({"type": "text", "text": summary})
+        for group in groups:
+            for activity in group.activities:
+                block = _preview_activity(activity, now, settings)
+                raw_plain.append(
+                    {"type": "text", "text": "\n".join(block["lines"])}
+                )
+                if block["image"]:
+                    raw_plain.append({"type": "image", "text": block["image"]})
+
+    raw_forward: list[dict[str, Any]] = []
+    for node in nodes:
+        segments: list[dict[str, Any]] = [
+            {"type": "text", "text": "\n".join(node["lines"])}
+        ]
+        if node.get("image"):
+            segments.append({"type": "image", "text": node["image"]})
+        raw_forward.append({"name": node["name"], "segments": segments})
+
     return {
         "count": count,
         "headline": headline,
         "summary": summary,
+        "raw": {
+            "plain": raw_plain,
+            "markdown": [{"type": "markdown", "text": "\n".join(markdown_lines)}],
+            "forward": raw_forward,
+        },
         "ack_hint": ack_hint,
         "summary_lines": summary_lines,
         "detail_buttons": detail_buttons,

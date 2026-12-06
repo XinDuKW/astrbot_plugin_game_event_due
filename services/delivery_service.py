@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from astrbot.api import logger
@@ -21,8 +21,11 @@ from astrbot.api.event import MessageChain
 import astrbot.api.message_components as Comp
 
 from ..sources.base import Game
+from .card_render_service import pillow_available, render_card
 from .cover_service import CoverResolver, select_within_budget
 from .message_formatter import (
+    CARD_BUTTON_MODE_MARKDOWN,
+    CARD_BUTTON_MODE_SPLIT,
     MARKDOWN_MODE_OFF,
     MARKDOWN_MODE_ON,
     STYLE_MARKDOWN,
@@ -34,6 +37,7 @@ from .message_formatter import (
     build_overview_blocks,
     build_reminder_parts,
     build_single_reminder_parts,
+    normalize_card_button_mode,
     normalize_markdown_mode,
     short_game_name,
     sort_plans_by_urgency,
@@ -43,6 +47,12 @@ from .message_formatter import (
 from .reminder_service import ReminderPlan
 
 NODE_NAME = "游戏活动日历"
+
+# 卡片模式下封面不再按体积裁剪：一张图里有几个封面都不影响条数，
+# 但用户把预算设得很小（比如 1MB）时也别让他整条图全是链接，抬到这个下限。
+CARD_COVER_BUDGET_MB = 32
+# 卡片模式补在图片前面的那行标题最多几个字，太长会挤成两行
+CARD_CAPTION_MAX = 40
 
 # 只有 aiocqhttp 系（NapCat / Lagrange 等）会真正渲染合并转发。
 # QQ 官方机器人适配器会忽略 Node/Nodes 组件，整条消息变空后被直接丢弃，
@@ -70,8 +80,23 @@ ACK_CONFIRM_BUTTON_LABEL = "确认不再提醒"
 # 下一轮该催还催——防止误点「我已知晓」后只能靠再点一次确认来纠正。
 ACK_CANCEL_BUTTON_ID = "game_event_ack_cancel"
 ACK_CANCEL_BUTTON_LABEL = "取消确认"
+# 按活动粒度的「别再催这个」：一条消息里每个活动一个按钮，点哪个停哪个。
+# 活动名当 label，所以按钮 id 必须带序号（QQ 适配器会校验 id 唯一）。
+ACK_ONE_BUTTON_ID = "game_event_ack_one"
+# 整个游戏的「都别催了」：停掉这个游戏名下所有还在催的活动。
+ACK_GAME_BUTTON_ID = "game_event_ack_game"
+ACK_GAME_LABEL_SUFFIX = "都别催了"
+# 活动名太长会把按钮挤成省略号，先截断（QQ 的 label 上限本来就是 10）。
+ACK_ONE_LABEL_MAX = 10
+# 一条消息里最多挂两行活动按钮（10 个），再多就把消息本身淹了。
+ACK_ONE_PER_ROW = 5
+ACK_ONE_ROWS_MAX = 2
+ACK_ONE_MAX = ACK_ONE_PER_ROW * ACK_ONE_ROWS_MAX
 # 测试按钮的回调上下文：插件收到它就知道这是一次通路测试，不去动真的提醒状态。
 ACK_BUTTON_TEST_DATA = {"test": "ack"}
+# 月卡提醒底部的续期按钮：「直接续 1 张」和「自己输张数」
+MONTHLY_CARD_BUTTON_ID = "game_event_monthly_card"
+MONTHLY_CARD_LABEL_MAX = 20
 
 # 摘要消息底下的「看详情」按钮：所有游戏共用这一个 action id（ButtonActionFilter
 # 只按 id 精确匹配，没法给每款游戏单独建一个），具体游戏放在回调 data 里。
@@ -304,6 +329,117 @@ class ActivityDeliveryService:
             logger.warning(f"构造「看详情」按钮失败，本条提醒不带按钮: {exc}")
             return []
 
+    @classmethod
+    def build_ack_one_rows(
+        cls,
+        entries: Sequence[tuple[str, Any]],
+        *,
+        game_entry: tuple[str, Any] | None = None,
+    ) -> list[Any]:
+        """构造「每个活动一个别再催」的按钮行，返回若干行。
+
+        entries 是 (按钮文字, 回调数据)，按紧急程度排好；超过 ACK_ONE_MAX
+        直接截断（详情消息本身还能看，按钮只是入口）。game_entry 是压在最后
+        的「这个游戏都别催了」，跟着最后一行走。
+        组件缺失（旧版 AstrBot）时返回空列表，调用方按「没有按钮」降级。
+        """
+        button_class = getattr(Comp, "Button", None)
+        row_class = getattr(Comp, "ActionRow", None)
+        if not (button_class and row_class) or not entries:
+            return []
+
+        flat: list[tuple[str, Any, str]] = [
+            (str(label)[:ACK_ONE_LABEL_MAX] or "活动", data, ACK_ONE_BUTTON_ID)
+            for label, data in list(entries)[:ACK_ONE_MAX]
+        ]
+        if game_entry is not None:
+            label = str(game_entry[0])[:ACK_ONE_LABEL_MAX] or "这个游戏"
+            flat.append((label, game_entry[1], ACK_GAME_BUTTON_ID))
+        rows: list[Any] = []
+        try:
+            for start in range(0, len(flat), ACK_ONE_PER_ROW):
+                chunk = flat[start : start + ACK_ONE_PER_ROW]
+                buttons = []
+                for index, (label, data, prefix) in enumerate(chunk, start=start):
+                    buttons.append(
+                        button_class(
+                            id=f"{prefix}_{index}",
+                            label=label,
+                            style=button_class.Style.DEFAULT,
+                            action=button_class.CallbackAction(data=data),
+                        )
+                    )
+                rows.append(row_class(buttons=buttons))
+            return rows
+        except Exception as exc:  # pragma: no cover - 取决于 AstrBot 版本
+            logger.warning(f"构造「别再催这个」按钮失败，本条提醒不带按钮: {exc}")
+            return []
+
+
+    @classmethod
+    def build_monthly_card_rows(
+        cls,
+        entries: Sequence[tuple[str, Any]],
+    ) -> list[Any]:
+        """构造月卡提醒底部的续期按钮行。
+
+        entries 是 (按钮文字, 回调数据)；第一个按钮用 PRIMARY 样式，因为「直接续
+        1 张」是绝大多数人唯一会点的那个。组件缺失（旧版 AstrBot）时返回空列表，
+        调用方按「没有按钮」降级为纯文字。
+        """
+        button_class = getattr(Comp, "Button", None)
+        row_class = getattr(Comp, "ActionRow", None)
+        if not (button_class and row_class) or not entries:
+            return []
+        try:
+            buttons = []
+            for index, (label, data) in enumerate(entries):
+                buttons.append(
+                    button_class(
+                        id=f"{MONTHLY_CARD_BUTTON_ID}_{index}",
+                        label=str(label)[:MONTHLY_CARD_LABEL_MAX] or "续期",
+                        style=(
+                            button_class.Style.PRIMARY
+                            if index == 0
+                            else button_class.Style.DEFAULT
+                        ),
+                        action=button_class.CallbackAction(data=data),
+                    )
+                )
+            return [row_class(buttons=buttons)]
+        except Exception as exc:  # pragma: no cover - 取决于 AstrBot 版本
+            logger.warning(f"构造月卡续期按钮失败，本条提醒不带按钮: {exc}")
+            return []
+
+    def card_enabled(
+        self,
+        umo: str,
+        settings: MessageSettings | None = None,
+    ) -> bool:
+        """这条消息要不要真画成一张卡片。
+
+        ``card_button_mode`` 选 markdown 时，只要这个平台能发 markdown，就不画卡片：
+        markdown 消息本身能内嵌封面，还能挂按钮，比「图 + 另一条按钮」干净。
+        """
+
+        effective = settings or self.settings
+        if not getattr(effective, "render_as_card", False):
+            return False
+        mode = normalize_card_button_mode(
+            getattr(effective, "card_button_mode", None)
+        )
+        if mode != CARD_BUTTON_MODE_MARKDOWN:
+            return True
+        markdown = normalize_markdown_mode(getattr(effective, "markdown_mode", None))
+        if markdown == MARKDOWN_MODE_OFF:
+            # 用户明确关了 markdown，只剩卡片这条路
+            return True
+        if markdown == MARKDOWN_MODE_ON:
+            # 强制 markdown 只对真能发 markdown 的平台有意义；OneBot 上照旧画卡片，
+            # 否则会退化成满屏星号的纯文本，比图还难看
+            return not self.supports_markdown(umo)
+        return not self.supports_markdown(umo)
+
     def message_style(
         self,
         umo: str,
@@ -316,6 +452,12 @@ class ActivityDeliveryService:
         markdown 生效时调用方不应再走转发分支。
         """
         effective = settings or self.settings
+        if getattr(effective, "render_as_card", False):
+            # 选了 markdown 分支时这条消息本来就该是 markdown（内嵌封面 + 按钮）
+            if not self.card_enabled(umo, effective):
+                return STYLE_MARKDOWN
+            # 否则整条消息是一张图，markdown 与转发都没有意义
+            return STYLE_PLAIN
         mode = normalize_markdown_mode(getattr(effective, "markdown_mode", None))
         if mode == MARKDOWN_MODE_OFF:
             return STYLE_PLAIN
@@ -335,6 +477,10 @@ class ActivityDeliveryService:
         markdown 是「一条消息里排版」，合并转发是「多条消息折叠成一条」，两者混在
         一起会把语法塞进节点里露出原始星号，所以 markdown 生效时一律不转发。
         """
+        effective = settings or self.settings
+        if getattr(effective, "render_as_card", False):
+            # 卡片会自己变成一条消息，再套一层转发只会多一层壳
+            return False
         return self.supports_forward(umo) and (
             self.message_style(umo, settings) == STYLE_PLAIN
         )
@@ -404,11 +550,49 @@ class ActivityDeliveryService:
     ) -> list[SendItem]:
         """决定每个片段怎么发：封面下载/压缩失败时整体降级为文字 + 链接。"""
         effective = settings or self.settings
+        source = effective
+        if getattr(effective, "render_as_card", False):
+            source = self._card_budget(effective)
         try:
-            return await self.resolve_parts(parts, effective)
+            items = await self.resolve_parts(parts, source)
         except Exception as exc:
             logger.warning(f"封面解析失败，改为只发文字与封面链接: {exc}")
-            return self._text_only(parts)
+            items = self._text_only(parts)
+        if getattr(effective, "render_as_card", False):
+            card = self._render_card(items)
+            if card is not None:
+                return [card]
+        return items
+
+    @staticmethod
+    def _card_budget(settings: MessageSettings) -> MessageSettings:
+        """卡片模式下放宽封面体积预算，别让整条图退化成链接列表。"""
+        try:
+            raw = int(settings.cover_max_total_mb or 0)
+        except (TypeError, ValueError):
+            raw = 0
+        if raw <= 0:
+            return settings
+        if raw >= CARD_COVER_BUDGET_MB:
+            return settings
+        return replace(settings, cover_max_total_mb=CARD_COVER_BUDGET_MB)
+
+    @staticmethod
+    def _render_card(items: Sequence[SendItem]) -> SendItem | None:
+        """把整串发送项画成一张图；失败返回 None，调用方回退普通消息。"""
+        if not pillow_available():
+            logger.warning("Pillow 不可用，跳过「整条消息渲染成一张图」")
+            return None
+        try:
+            data = render_card(
+                [(item.kind, item.text, item.data) for item in items]
+            )
+        except Exception as exc:
+            logger.warning(f"消息渲染成图失败，回退普通消息: {exc}")
+            return None
+        if not data:
+            return None
+        return SendItem(SEND_IMAGE, data=data)
 
     @staticmethod
     def _build_image(item: SendItem) -> Any | None:
@@ -444,6 +628,23 @@ class ActivityDeliveryService:
                 component if component is not None else Comp.Plain(f"封面：{item.url}")
             )
         return chain
+
+    @staticmethod
+    def _card_caption(parts: Sequence[MessagePart]) -> str:
+        """取正文第一行当卡片前面的标题。
+
+        纯图片消息没有正文，AstrBot 的 QQ 官方适配器会把按钮 label 拼成正文发出去；
+        补一行真实标题就能绕开那个分支，按钮不再是「文字」。
+        """
+
+        for part in parts:
+            if getattr(part, "kind", "") != "text":
+                continue
+            for line in str(getattr(part, "value", "")).splitlines():
+                text = line.strip()
+                if text:
+                    return text[:CARD_CAPTION_MAX]
+        return ""
 
     @staticmethod
     def _plain_chain(text: str) -> list[Any]:
@@ -668,6 +869,24 @@ class ActivityDeliveryService:
             logger.warning(f"合并转发发送失败，回退为普通消息: {exc}")
             return False
 
+    async def _send_followup(
+        self,
+        umo: str,
+        followup: Sequence[Any],
+        settings: MessageSettings,
+    ) -> bool:
+        """卡片发完之后那条「标题 + 按钮」。
+
+        主消息（那张图）已经送到了，这条失败也只在日志里说一声，不算整体失败。
+        """
+
+        if not followup:
+            return True
+        if await self._try_send(umo, followup, settings):
+            return True
+        logger.warning(f"卡片后面的按钮没能送到 {umo}，图已经发出")
+        return True
+
     async def _try_send(
         self,
         umo: str,
@@ -714,7 +933,11 @@ class ActivityDeliveryService:
         """
         if not enabled or not self.supports_button(umo):
             return []
-        if settings.use_forward_node and self._can_forward(umo, settings):
+        if (
+            settings.use_forward_node
+            and not getattr(settings, "render_as_card", False)
+            and self._can_forward(umo, settings)
+        ):
             return []
         row = self.build_ack_row(data, confirm=confirm)
         return [row] if row is not None else []
@@ -743,35 +966,66 @@ class ActivityDeliveryService:
             return True
 
         effective = settings or self.settings
-        items = await self.items_of(parts, effective)
         # 不支持 inline keyboard 的平台（OneBot 等）连额外的按钮行也一起跳过，
         # 否则调用方传进来的一行按钮会被当成未知组件塞进消息里。
-        extra = (
-            [row for row in extra_rows if row is not None]
-            if self.supports_button(umo)
-            else []
+        extra: list[Any] = []
+        if self.supports_button(umo):
+            extra.extend(row for row in extra_rows if row is not None)
+            extra.extend(
+                self._ack_extra(umo, effective, ack_button, ack_data, ack_confirm)
+            )
+        # 卡片是一条「只有图片」的消息，AstrBot 拿不到正文时会把按钮文字拼成正文
+        # 发出去（用户看到的是一行「已续1张 / 自定义张数」），按钮反而没了。
+        # 带按钮时只能二选一：markdown 消息（封面走内嵌链接，按钮跟着一起发），
+        # 或者 split（图一条、按钮另外一条，因为 QQ 的图片消息不渲染键盘）。
+        keep_card = self.card_enabled(umo, effective)
+        split_card = bool(
+            extra
+            and keep_card
+            and normalize_card_button_mode(
+                getattr(effective, "card_button_mode", None)
+            )
+            == CARD_BUTTON_MODE_SPLIT
         )
-        extra.extend(self._ack_extra(umo, effective, ack_button, ack_data, ack_confirm))
+        if keep_card and not split_card:
+            # 有按钮但卡片带不了，退回文字；markdown 分支则本来就不画卡片
+            effective = replace(
+                effective, render_as_card=False, use_forward_node=False
+            )
+            keep_card = False
+        elif not keep_card:
+            effective = replace(effective, render_as_card=False)
+        items = await self.items_of(parts, effective)
+        chain = self.build_chain(items)
+        # QQ 的富媒体消息（msg_type=7）会把 keyboard 字段一起提交，但客户端并不画按钮，
+        # 实测只有「文字消息 + 键盘」才出按钮。所以 split 模式下卡片和按钮分两条发。
+        followup: list[Any] = []
+        if split_card:
+            caption = self._card_caption(parts)
+            followup = ([Comp.Plain(caption)] if caption else []) + extra
+        else:
+            # 普通消息，按钮直接跟在正文后面
+            chain = chain + extra
 
         if await self._try_send(
             umo,
-            self.build_chain(items) + extra,
+            chain,
             effective,
             node_name=node_name,
             forward_title=forward_title,
         ):
-            return True
+            return await self._send_followup(umo, followup, effective)
 
         if any(item.is_image for item in items):
             logger.warning(f"含封面的消息未能送达 {umo}，改为发送封面链接重试")
             if await self._try_send(
                 umo,
-                self.build_chain(items, images_as_links=True) + extra,
+                self.build_chain(items, images_as_links=True),
                 effective,
                 node_name=node_name,
                 forward_title=forward_title,
             ):
-                return True
+                return await self._send_followup(umo, followup, effective)
 
         logger.error(f"活动推送最终发送失败 {umo}")
         return False

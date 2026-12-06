@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from collections.abc import Sequence
@@ -22,9 +22,12 @@ from .services.delivery_service import (
     ACK_BUTTON_TEST_DATA,
     ACK_CANCEL_BUTTON_ID,
     ACK_CONFIRM_BUTTON_ID,
+    ACK_GAME_LABEL_SUFFIX,
+    ACK_ONE_MAX,
     DETAIL_ALL,
     DETAIL_ALL_LABEL,
     DETAIL_MAX_BUTTONS,
+    MONTHLY_CARD_BUTTON_ID,
     ActivityDeliveryService,
 )
 from .services.message_formatter import (
@@ -32,6 +35,9 @@ from .services.message_formatter import (
     COVER_MODE_LINK,
     COVER_MODE_OFF,
     DEFAULT_ACTIVITY_SEPARATOR,
+    DEFAULT_BUTTON_TEST_COMMAND,
+    DEFAULT_CARD_BUTTON_MODE,
+    DEFAULT_CARD_TEST_COMMAND,
     DEFAULT_COVER_MAX_TOTAL_MB,
     DEFAULT_COVER_MAX_WIDTH,
     DEFAULT_COVER_MODE,
@@ -39,6 +45,7 @@ from .services.message_formatter import (
     DEFAULT_GAME_SHORT_NAMES,
     DEFAULT_MARKDOWN_COVER_LIMIT,
     DEFAULT_MARKDOWN_MODE,
+    DEFAULT_RENDER_AS_CARD,
     DEFAULT_URGENCY_RULES,
     PART_TEXT,
     MessagePart,
@@ -48,6 +55,8 @@ from .services.message_formatter import (
     build_urgent_dm_parts,
     build_urgent_dm_summary_parts,
     display_game_name,
+    match_test_command,
+    normalize_card_button_mode,
     normalize_cover_mode,
     normalize_game_aliases,
     normalize_game_short_names,
@@ -55,6 +64,23 @@ from .services.message_formatter import (
     normalize_markdown_mode,
     parse_urgency_rules,
     short_game_name,
+)
+from .services.monthly_card_service import (
+    DEFAULT_CARD_DAYS,
+    MAX_CARD_COUNT,
+    MonthlyCard,
+    MonthlyCardSettings,
+    DELETE_TOKENS,
+    custom_game_id,
+    split_card_args,
+    build_renew_reply,
+    describe_list,
+    extend,
+    normalize_tiers,
+    parse_count,
+    parse_days,
+    parse_quantity,
+    set_remaining,
 )
 from .services.template_preview import (
     format_game_pairs,
@@ -186,8 +212,6 @@ USAGE_MIGRATE = (
 
 # 分隔符过长会撑爆消息，这里做一个上限保护
 MAX_SEPARATOR_LENGTH = 40
-
-
 class GameActivityPlugin(Star):
     """游戏活动日历插件主类。"""
 
@@ -250,6 +274,15 @@ class GameActivityPlugin(Star):
             ),
         )
         self.message_settings = self._build_message_settings()
+        # 私聊可用的按钮测试指令；留空表示不注册这个入口
+        self.button_test_command = str(
+            self._cfg("testing", "button_test_command", DEFAULT_BUTTON_TEST_COMMAND)
+            or ""
+        ).strip()
+        self.card_test_command = str(
+            self._cfg("testing", "card_test_command", DEFAULT_CARD_TEST_COMMAND)
+            or ""
+        ).strip()
 
         # 紧急私聊提醒：进档后按间隔重复私聊，直到对方确认知晓
         self.urgent_dm = UrgentDmSettings(
@@ -281,6 +314,15 @@ class GameActivityPlugin(Star):
             ),
         )
 
+        # 月卡：用户自己登记到期日，快到点时私聊催，点按钮就能续
+        self.monthly_card = MonthlyCardSettings(
+            enabled=self._cfg_bool("monthly_card", "enable", True),
+            tiers=normalize_tiers(self._cfg("monthly_card", "tiers", "3,1,0")),
+            days=max(1, self._cfg_int("monthly_card", "days", DEFAULT_CARD_DAYS)),
+        )
+        # 点了「自定义张数」之后等着用户回一个数字：umo -> (game_id, 截止时间)
+        self._monthly_card_pending: dict[str, tuple[str, datetime]] = {}
+
         self.http_client = JsonHttpClient(
             proxy=self.proxy or None,
             timeout=float(self.request_timeout),
@@ -310,6 +352,7 @@ class GameActivityPlugin(Star):
                 1, self._cfg_int("reminder", "state_retention_days", 30)
             ),
             urgent_dm=self.urgent_dm,
+            monthly_card=self.monthly_card,
         )
 
         self.subscriptions = SubscriptionService(
@@ -352,6 +395,12 @@ class GameActivityPlugin(Star):
         ),
         cover_mode=normalize_cover_mode(
             self._cfg("message_format", "cover_mode", DEFAULT_COVER_MODE)
+        ),
+        render_as_card=self._cfg_bool(
+            "message_format", "render_as_card", DEFAULT_RENDER_AS_CARD
+        ),
+        card_button_mode=normalize_card_button_mode(
+            self._cfg("message_format", "card_button_mode", DEFAULT_CARD_BUTTON_MODE)
         ),
         include_tags=self._cfg_bool("message_format", "include_tags", True),
         include_extra_times=self._cfg_bool(
@@ -441,11 +490,21 @@ class GameActivityPlugin(Star):
         self.polling.message_settings = self.message_settings
         self.cover_resolver.compress = self.message_settings.cover_compress
         self.cover_resolver.max_width = self.message_settings.cover_max_width
+        self.button_test_command = str(
+            self._cfg("testing", "button_test_command", DEFAULT_BUTTON_TEST_COMMAND)
+            or ""
+        ).strip()
+        self.card_test_command = str(
+            self._cfg("testing", "card_test_command", DEFAULT_CARD_TEST_COMMAND)
+            or ""
+        ).strip()
 
     def message_format_values(self) -> dict[str, Any]:
         """把当前消息格式设置还原成页面可编辑的原始值。"""
         settings = self.message_settings
         return {
+            "render_as_card": settings.render_as_card,
+            "card_button_mode": settings.card_button_mode,
             "use_forward_node": settings.use_forward_node,
             "forward_node_name": settings.forward_node_name,
             "use_short_names": settings.use_short_names,
@@ -1470,6 +1529,343 @@ class GameActivityPlugin(Star):
             + f"\n\n{USAGE_URGENT_DM}"
         )
 
+    # ---- 月卡（只走私聊） ----
+
+    @staticmethod
+    def _monthly_card_umo(event: AstrMessageEvent) -> str:
+        """月卡只在私聊里用：私聊返回 UMO，群聊返回空串。"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        return umo if "FriendMessage" in umo else ""
+
+    @staticmethod
+    def _monthly_card_private_only_reply() -> str:
+        return '月卡只在私聊里用，私聊我发 /月卡 就能登记。\n（群里登记等于当众报账）'
+
+    async def _monthly_card_cards(self, umo: str) -> dict[str, MonthlyCard]:
+        data = await self.subscriptions.get_monthly_cards()
+        return dict(data.get(umo) or {})
+
+    async def _monthly_card_save(self, umo: str, card: MonthlyCard) -> MonthlyCard:
+        data = await self.subscriptions.get_monthly_cards()
+        self.subscriptions.put_monthly_card(data, umo, card)
+        await self.subscriptions.save_monthly_cards(data)
+        return card
+
+    async def _apply_monthly_card(
+        self, umo: str, game_id: str, count: int, name: str = ""
+    ) -> MonthlyCard | None:
+        """续 count 张月卡（首次登记等价于从今天开始买）。"""
+        now = datetime.now(GAME_TIMEZONE)
+        current = (await self._monthly_card_cards(umo)).get(game_id)
+        display = (
+            name
+            or self._monthly_card_display(game_id)
+            or (current.name if current else "")
+        )
+        if not display:
+            return None
+        expire = extend(
+            current.expire if current else None,
+            now,
+            self.monthly_card.days,
+            count,
+        )
+        return await self._monthly_card_save(
+            umo,
+            MonthlyCard(
+                game_id=game_id,
+                name=display,
+                expire=expire,
+                days=self.monthly_card.days,
+                # 续过之后清空已提醒档位，不然同一个档位永远不会再提醒
+                sent={},
+            ),
+        )
+
+    async def _set_monthly_card_remaining(
+        self, umo: str, game_id: str, days: int, name: str = ""
+    ) -> MonthlyCard | None:
+        """按游戏里显示的天数直接定到期日，用来校准误触。"""
+        now = datetime.now(GAME_TIMEZONE)
+        current = (await self._monthly_card_cards(umo)).get(game_id)
+        display = (
+            name
+            or self._monthly_card_display(game_id)
+            or (current.name if current else "")
+        )
+        if not display:
+            return None
+        return await self._monthly_card_save(
+            umo,
+            MonthlyCard(
+                game_id=game_id,
+                name=display,
+                expire=set_remaining(now, days),
+                days=self.monthly_card.days,
+                sent={},
+            ),
+        )
+
+    def _monthly_card_display(self, game_id: str) -> str:
+        """内置游戏取 registry 里的名字；认不出来就返回空串（表示没这条记录）。"""
+
+        game = self.registry.get(game_id)
+        return game.name if game is not None else ""
+
+    def _monthly_card_target(
+        self, token: str, cards: dict[str, MonthlyCard]
+    ) -> tuple[str, str, bool] | None:
+        """把用户写的游戏名解析成（id, 显示名, 是否内置游戏）。
+
+        认不出来的名字不报错，当成自定义游戏登记 —— 插件只认识 18 款内置游戏，
+        「崩坏3」这种想加就得自己起名。同一个名字永远落到同一条记录。
+        """
+
+        games = self.registry.resolve(token)
+        if len(games) > 1:
+            return None
+        if len(games) == 1:
+            return games[0].game_id, games[0].name, True
+        game_id = custom_game_id(token)
+        existing = cards.get(game_id)
+        if existing is not None:
+            return game_id, existing.name, False
+        return game_id, " ".join(token.split()), False
+
+    @staticmethod
+    def _monthly_card_game_reply(token: str, games: Sequence[Any]) -> str:
+        if not games:
+            return f'没认出来「{token}」是哪个游戏。发 /活动游戏 看看支持哪些。'
+        names = '、'.join(game.name for game in games[:5])
+        return f'「{token}」对上好几个游戏：{names}。写清楚一点再试。'
+
+    def _monthly_card_pending_prune(self) -> None:
+        now = datetime.now(GAME_TIMEZONE)
+        for umo, (_, deadline) in list(self._monthly_card_pending.items()):
+            if now >= deadline:
+                self._monthly_card_pending.pop(umo, None)
+
+    @filter.command("月卡", alias={"续月卡", "game_monthly_card"})
+    async def monthly_card_command(self, event: AstrMessageEvent):
+        """登记或续期月卡：/月卡 原神 1（还剩 1 天）、/月卡 原神 2张（加 60 天）。"""
+        umo = self._monthly_card_umo(event)
+        if not umo:
+            yield event.plain_result(self._monthly_card_private_only_reply())
+            return
+        tokens = self._args(event)
+        if not tokens:
+            cards = await self._monthly_card_cards(umo)
+            yield event.plain_result(
+                describe_list(list(cards.values()), datetime.now(GAME_TIMEZONE))
+            )
+            return
+
+        cards = await self._monthly_card_cards(umo)
+        # 游戏名可能自己带空格（「崩坏 3」），先整段当名字试一次；整段不是已登记的
+        # 记录时再从右往左剥掉尾巴上的数量。
+        target = self._monthly_card_target(" ".join(tokens), cards)
+        raw = ""
+        if target is None or target[0] not in cards:
+            game_text, raw = split_card_args(tokens)
+            target = self._monthly_card_target(game_text, cards)
+        if target is None:
+            yield event.plain_result(
+                self._monthly_card_game_reply(
+                    " ".join(tokens), self.registry.resolve(tokens[0])
+                )
+            )
+            return
+        game_id, game_name, known = target
+        now = datetime.now(GAME_TIMEZONE)
+        if not known and not raw and game_id not in cards:
+            # 自定义游戏不带上数量就不建记录：手滑打错一个字不该多出一条月卡
+            yield event.plain_result(
+                f'「{game_name}」不在内置游戏列表里，但可以当自定义游戏登记。\n'
+                f'加 30 天：/月卡 {game_name} 1张\n'
+                f'还剩 30 天：/月卡 {game_name} 30'
+            )
+            return
+
+        # 不带单位按天算（登记只要一个数字），写「张」才按整张 30 天算
+        is_day = False
+        count = 1
+        if raw.startswith('剩'):
+            days = parse_days(raw[1:])
+            if days is None:
+                yield event.plain_result('天数没看懂，写成「/月卡 原神 剩12天」。')
+                return
+            is_day = True
+        else:
+            parsed = (1, "card") if not raw else parse_quantity(raw)
+            if parsed is None:
+                yield event.plain_result(
+                    f'没看懂。写「/月卡 原神 1」= 还剩 1 天，'
+                    f'「/月卡 原神 1张」= 加 {self.monthly_card.days} 天，'
+                    f'张数最多 {MAX_CARD_COUNT}。'
+                )
+                return
+            value, unit = parsed
+            is_day = unit == "day"
+            if is_day:
+                days = value
+            else:
+                count = value
+        if is_day:
+            card = await self._set_monthly_card_remaining(
+                umo, game_id, days, game_name
+            )
+        else:
+            card = await self._apply_monthly_card(umo, game_id, count, game_name)
+        if card is None:
+            yield event.plain_result(f'没找到「{game_name}」的月卡记录。')
+            return
+        if is_day:
+            when = card.expire.astimezone(GAME_TIMEZONE).strftime("%Y-%m-%d")
+            yield event.plain_result(
+                f'✅ {card.name} 已登记为还剩 {card.remaining(now)} 天\n到期日：{when}'
+            )
+            return
+        yield event.plain_result(
+            build_renew_reply(card, now, count, self.monthly_card.days)
+        )
+
+    @filter.command("查询月卡", alias={"月卡查询", "月卡列表"})
+    async def monthly_card_list_command(self, event: AstrMessageEvent):
+        """列出所有已登记的月卡与剩余天数。"""
+        umo = self._monthly_card_umo(event)
+        if not umo:
+            yield event.plain_result(self._monthly_card_private_only_reply())
+            return
+        cards = await self._monthly_card_cards(umo)
+        yield event.plain_result(
+            describe_list(list(cards.values()), datetime.now(GAME_TIMEZONE))
+        )
+
+    @filter.command("调整月卡", alias={"修改月卡"})
+    async def monthly_card_adjust_command(self, event: AstrMessageEvent):
+        """手动改到期日: /调整月卡 原神 12（还剩 12 天）或 /调整月卡 原神 删。"""
+        umo = self._monthly_card_umo(event)
+        if not umo:
+            yield event.plain_result(self._monthly_card_private_only_reply())
+            return
+        tokens = self._args(event)
+        if len(tokens) < 2:
+            yield event.plain_result(
+                '用法：/调整月卡 原神 12（改成还剩 12 天）\n'
+                '　　　/调整月卡 原神 删（删掉这条记录）'
+            )
+            return
+        cards = await self._monthly_card_cards(umo)
+        game_text, raw = split_card_args(tokens)
+        target = self._monthly_card_target(game_text, cards)
+        if target is None:
+            yield event.plain_result(
+                self._monthly_card_game_reply(
+                    game_text, self.registry.resolve(game_text)
+                )
+            )
+            return
+        game_id, game_name, _known = target
+        if raw in DELETE_TOKENS:
+            data = await self.subscriptions.get_monthly_cards()
+            removed = self.subscriptions.drop_monthly_card(data, umo, game_id)
+            if removed is None:
+                yield event.plain_result(f'你没有登记过「{game_name}」的月卡。')
+                return
+            await self.subscriptions.save_monthly_cards(data)
+            yield event.plain_result(f'🗑 已删掉「{game_name}」的月卡记录。')
+            return
+        days = parse_days(raw)
+        if days is None:
+            yield event.plain_result('天数没看懂，写成「/调整月卡 原神 12」。')
+            return
+        card = await self._set_monthly_card_remaining(umo, game_id, days, game_name)
+        if card is None:
+            yield event.plain_result(f'没找到「{game_name}」的月卡记录。')
+            return
+        now = datetime.now(GAME_TIMEZONE)
+        when = card.expire.astimezone(GAME_TIMEZONE).strftime("%Y-%m-%d")
+        yield event.plain_result(
+            f'✅ {card.name} 已调整为还剩 {card.remaining(now)} 天\n到期日：{when}'
+        )
+
+    @filter.button_action(MONTHLY_CARD_BUTTON_ID)
+    async def monthly_card_by_button(self, event: AstrMessageEvent):
+        """月卡提醒里的「已续1张」与「自定义张数」两个按钮。"""
+        data = self._button_data(event)
+        if not isinstance(data, dict):
+            return
+        action = str(data.get("mc") or "")
+        game_id = str(data.get("g") or "")
+        umo = self._self_private_umo(event)
+        event.stop_event()
+        now = datetime.now(GAME_TIMEZONE)
+
+        if action == 'renew':
+            try:
+                count = int(data.get("n") or 1)
+            except (TypeError, ValueError):
+                count = 1
+            count = min(max(count, 1), MAX_CARD_COUNT)
+            card = await self._apply_monthly_card(umo, game_id, count)
+            if card is None:
+                yield event.plain_result(
+                    '这张月卡对应的游戏已经不在数据源里了，用 /调整月卡 重新登记吧。'
+                )
+                return
+            yield event.plain_result(
+                build_renew_reply(card, now, count, self.monthly_card.days)
+            )
+            return
+
+        if action == 'more':
+            self._monthly_card_pending_prune()
+            self._monthly_card_pending[umo] = (
+                game_id,
+                now + timedelta(minutes=10),
+            )
+            yield event.plain_result(
+                f'要续几张？直接回一个数字（1-{MAX_CARD_COUNT}），'
+                f'我按每张 {self.monthly_card.days} 天给你加上。\n不想续就发别的，10 分钟内有效。'
+            )
+            return
+
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def monthly_card_by_text(self, event: AstrMessageEvent):
+        """「自定义张数」之后的下一条纯数字私聊消息，当作要续的张数。"""
+        if not self._monthly_card_pending:
+            return
+        umo = self._monthly_card_umo(event)
+        if not umo:
+            return
+        pending = self._monthly_card_pending.get(umo)
+        if pending is None:
+            return
+        now = datetime.now(GAME_TIMEZONE)
+        game_id, deadline = pending
+        if now >= deadline:
+            self._monthly_card_pending.pop(umo, None)
+            return
+        text = event.message_str.strip()
+        if not text.isdigit():
+            # 不是数字就别抢，留给别的指令
+            return
+        self._monthly_card_pending.pop(umo, None)
+        event.stop_event()
+        count = parse_count(text)
+        if count is None:
+            yield event.plain_result(
+                f'张数要在 1-{MAX_CARD_COUNT} 之间，这条不算数，重新点按钮吧。'
+            )
+            return
+        card = await self._apply_monthly_card(umo, game_id, count)
+        if card is None:
+            yield event.plain_result('这张月卡对应的游戏已经不在数据源里了。')
+            return
+        yield event.plain_result(
+            build_renew_reply(card, now, count, self.monthly_card.days)
+        )
+
     @filter.command("我已知晓", alias={"活动已知晓", "game_ack", "已知晓"})
     async def ack_urgent_dm(self, event: AstrMessageEvent):
         """确认已知晓: /我已知晓 [活动名关键词|全部]，停止对自己的紧急提醒。"""
@@ -1479,6 +1875,179 @@ class GameActivityPlugin(Star):
             yield event.plain_result(self._ack_no_match_reply(tokens))
             return
         yield event.plain_result(self._ack_reply(acked, ack_all=ack_all))
+
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def card_test_by_command(self, event: AstrMessageEvent):
+        """私聊发图片测试指令，直接看一条消息画成一张图是什么样。
+
+        同样只在私聊响应；强制走卡片模式，哪怕配置里关着，
+        这样关掉卡片后想复查渲染效果不用先去改配置。
+        """
+        command = self.card_test_command
+        if not command:
+            return
+        if not match_test_command(event.message_str, command):
+            return
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if "FriendMessage" not in umo:
+            return
+        event.stop_event()
+        await self._send_card_test(umo)
+
+    async def _send_card_test(self, umo: str) -> None:
+        """用当前配置真渲染一张卡片发出去，失败了会自己退回文字 + 多图。"""
+        now = datetime.now(GAME_TIMEZONE)
+        activities, _sample = await self._button_test_activities(umo, now)
+        settings = replace(
+            self.message_settings,
+            render_as_card=True,
+            cover_mode=COVER_MODE_IMAGE,
+        )
+        parts: list[MessagePart]
+        game = None
+        if activities:
+            game_id = activities[0].game_id
+            game = self.registry.get(game_id)
+            same = [item for item in activities if item.game_id == game_id]
+            if game is not None:
+                parts = build_overview_parts(
+                    game,
+                    same,
+                    now,
+                    settings,
+                    style=self.delivery.message_style(umo, settings),
+                )
+            else:
+                parts = [MessagePart(PART_TEXT, "活动数据里找不到对应的游戏。")]
+        else:
+            parts = [MessagePart(PART_TEXT, "没有活动数据，先看看渲染器本身。")]
+        await self.delivery.send_parts(umo, parts, settings)
+
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def button_test_by_command(self, event: AstrMessageEvent):
+        """私聊发可配置的测试指令，把当前能点的按钮全列出来。
+
+        只在私聊响应：按钮点一下就是一次回调，扔群里等于邀请所有人点，
+        所以群聊里连提示都不给。指令名在「测试指令」里改，留空即关闭。
+        """
+        command = self.button_test_command
+        if not command:
+            return
+        if not match_test_command(event.message_str, command):
+            return
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if "FriendMessage" not in umo:
+            return
+        event.stop_event()
+        await self._send_button_test(umo)
+
+    async def _send_button_test(self, umo: str) -> None:
+        """把「能点的按钮」和「对应的文字指令」一起发出去。"""
+        now = datetime.now(GAME_TIMEZONE)
+        activities, sample = await self._button_test_activities(umo, now)
+        with_button = bool(
+            self.urgent_dm.ack_button and self.delivery.supports_button(umo)
+        )
+        # 有按钮的平台跟随配置走：card_button_mode 选 split 就是「图一条 + 按钮一条」，
+        # 正是这条指令要验的效果；没有按钮的平台则关掉卡片，好让清单以文字/转发形式看清楚。
+        settings = self.message_settings
+        if not with_button:
+            settings = replace(settings, render_as_card=False)
+        if not with_button and self.delivery.supports_forward(umo):
+            # OneBot 系没有可点按钮，折叠成一条合并转发，别刷屏
+            settings = replace(settings, use_forward_node=True)
+        text = self._button_test_text(
+            activities, now, with_button=with_button, sample=sample
+        )
+        extra: list[Any] = []
+        if with_button and activities:
+            ordered = sorted(activities, key=lambda item: item.end_time or now)
+            same_game = [
+                item for item in ordered if item.game_id == ordered[0].game_id
+            ]
+            extra = self._ack_one_rows_for(same_game, ordered[0].game_id, now)
+        await self.delivery.send_parts(
+            umo,
+            [MessagePart(PART_TEXT, text)],
+            settings,
+            node_name="按钮测试",
+            forward_title="按钮测试",
+            ack_button=with_button,
+            ack_data=ACK_BUTTON_TEST_DATA,
+            extra_rows=extra,
+        )
+
+    async def _button_test_activities(
+        self, umo: str, now: datetime
+    ) -> tuple[list[Any], bool]:
+        """优先用真实的待催活动，没有就造示例数据，保证指令随时能试。"""
+        batch: list[str] = []
+        getter = getattr(self.subscriptions, "get_urgent_dm", None)
+        if callable(getter):
+            try:
+                data = await getter()
+                batch = list(SubscriptionService.latest_batch(data, umo))
+            except Exception as exc:
+                logger.warning(f"按钮测试读取待催列表失败: {exc}")
+        if batch:
+            wanted = set(batch)
+            games: list[str] = []
+            for uid in batch:
+                gid = str(uid).split("|", 1)[0]
+                if gid and gid not in games:
+                    games.append(gid)
+            found: list[Any] = []
+            for gid in games:
+                try:
+                    fetched = await self.polling.fetch_activities(gid)
+                except Exception as exc:
+                    logger.warning(f"按钮测试取 {gid} 活动失败: {exc}")
+                    continue
+                found.extend(item for item in fetched if item.uid in wanted)
+            if found:
+                return found, False
+        picks = self.registry.ordered()[:1]
+        simulated = (
+            simulate_urgent_activities(picks, now, 1, per_game=1) if picks else []
+        )
+        return list(simulated), True
+
+    def _button_test_text(
+        self,
+        activities: Sequence[Any],
+        now: datetime,
+        *,
+        with_button: bool,
+        sample: bool,
+    ) -> str:
+        lines = ["🧪 按钮测试" + ("（示例数据）" if sample else "")]
+        if not activities:
+            lines.append("")
+            lines.append("现在没有正在催的活动，也没造出示例数据。")
+            return "\n".join(lines)
+        ordered = sorted(activities, key=lambda item: item.end_time or now)
+        if with_button:
+            lines.append("点下面的按钮只会回一句提示，不会真的停掉提醒。")
+            lines.append("")
+            lines.append("活动按钮：一个活动一个，点了就是「别再催这个」")
+            for item in ordered[:6]:
+                lines.append(f"· {item.name}")
+            lines.append("")
+            lines.append("最后那个「XX 都别催了」是整个游戏一起停，")
+            lines.append("底部「我已知晓」停的是最近一批。")
+        else:
+            lines.append("当前平台没有可点按钮，下面这些文字指令效果一样：")
+            lines.append("")
+            for item in ordered[:6]:
+                lines.append(f"· 「{item.name}」→ /我已知晓 {item.name}")
+            game = self.registry.get(ordered[0].game_id)
+            name = display_game_name(game, self.message_settings) if game else ""
+            if name:
+                lines.append(f"· 「{name} 都别催了」→ /我已知晓 {name}")
+            lines.append("· 「我已知晓」→ /我已知晓")
+        lines.append("")
+        lines.append("（这只是测试，提醒照常）")
+        return "\n".join(lines)
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def ack_by_keyword(self, event: AstrMessageEvent):
@@ -1601,6 +2170,36 @@ class GameActivityPlugin(Star):
         raw = self._button_data(event)
         if not isinstance(raw, dict):
             return
+
+        # 同一个 handler 接住所有按钮（id 唯一，没法按 id 分流），所以先看 data
+        # 里带的是哪种意图：单个活动、整个游戏，都没有才当「看详情」。
+        ack_uid = str(raw.get("ack_uid") or "").strip()
+        if ack_uid:
+            event.stop_event()
+            if not self.urgent_dm.enabled:
+                return
+            acked = await self._ack_by_key(
+                self._self_private_umo(event), uids=(ack_uid,)
+            )
+            if not acked:
+                yield event.plain_result("这个活动已经确认过了，不会再催你。")
+                return
+            yield event.plain_result(self._ack_one_reply(acked))
+            return
+        ack_game = str(raw.get("ack_game") or "").strip()
+        if ack_game:
+            event.stop_event()
+            if not self.urgent_dm.enabled:
+                return
+            acked = await self._ack_by_key(
+                self._self_private_umo(event), games=(ack_game,)
+            )
+            if not acked:
+                yield event.plain_result("这个游戏的活动都确认过了，不会再催你。")
+                return
+            yield event.plain_result(self._ack_one_reply(acked, by_game=True))
+            return
+
         game_id = str(raw.get("detail") or "").strip()
         if not game_id:
             return
@@ -1679,7 +2278,7 @@ class GameActivityPlugin(Star):
         for item in activities:
             by_game.setdefault(item.game_id, []).append(item)
         sent = False
-        for items in by_game.values():
+        for game_id, items in by_game.items():
             parts = build_urgent_dm_parts(
                 items,
                 now,
@@ -1690,6 +2289,18 @@ class GameActivityPlugin(Star):
             )
             if not parts:
                 continue
+            # 详情里每个活动挂一个「别再催这个」：看到具体是哪个活动了，
+            # 这时候才谈得上只停一个；再加上整游戏的按钮，免得一个个点。
+            extra_rows = self._ack_one_rows_for(items, game_id, now) if with_button else ()
+            if with_button and len(items) > ACK_ONE_MAX:
+                # 按钮一行 5 个、最多两行；超出的只能打字，明说一句比静悄悄少按钮好
+                parts = list(parts) + [
+                    MessagePart(
+                        PART_TEXT,
+                        f"（活动太多，按钮只放了最急的 {ACK_ONE_MAX} 个；"
+                        "要停其它的回 /我已知晓 活动名）",
+                    )
+                ]
             ok = False
             for target in (umo, fallback_umo):
                 if not target:
@@ -1700,6 +2311,7 @@ class GameActivityPlugin(Star):
                     replace(settings, use_forward_node=False),
                     node_name=settings.forward_node_name,
                     ack_button=with_button,
+                    extra_rows=extra_rows,
                 )
                 if ok:
                     if target != umo:
@@ -1752,6 +2364,61 @@ class GameActivityPlugin(Star):
             await self.subscriptions.save_urgent_dm(data)
         return (acked, ack_all)
 
+    async def _ack_by_key(
+        self,
+        umo: str,
+        *,
+        uids: Sequence[str] = (),
+        games: Sequence[str] = (),
+    ) -> list[str]:
+        """按活动 uid 或整个游戏确认，返回被确认的活动名。
+
+        按钮只能带一个字符串，所以这里只接受单个 uid / 单个 game_id；
+        两者都为空时不做事（调用方已经保证不会走到这儿）。
+        """
+        data = await self.subscriptions.get_urgent_dm()
+        if not data.get(umo):
+            return []
+        now = datetime.now(GAME_TIMEZONE)
+        if uids:
+            acked = SubscriptionService.ack_urgent_uids(data, umo, now, uids)
+        elif games:
+            acked = SubscriptionService.ack_urgent_games(data, umo, now, games)
+        else:
+            return []
+        if acked:
+            await self.subscriptions.save_urgent_dm(data)
+        return acked
+
+    @staticmethod
+    def _ack_one_reply(acked: Sequence[str], *, by_game: bool = False) -> str:
+        names = "、".join(acked[:6])
+        extra = "" if len(acked) <= 6 else f" 等 {len(acked)} 个活动"
+        what = "这个游戏剩下的活动" if by_game else "这个活动"
+        return f"✅ 已停掉{what}：{names}{extra}\n（别的活动照常提醒）"
+
+    def _ack_one_rows_for(
+        self,
+        activities: Sequence[Any],
+        game_id: str,
+        now: datetime,
+    ) -> list[Any]:
+        """详情消息里每个活动一个「别再催这个」，末尾带整个游戏的按钮。
+
+        按剩余时间从紧到松排；超过 ACK_ONE_MAX 的部分按钮放不下，
+        只能靠打字「/我已知晓 活动名」。
+        """
+        ordered = sorted(activities, key=lambda item: item.end_time or now)
+        entries = [(item.name, {"ack_uid": item.uid}) for item in ordered]
+        game = self.registry.get(game_id)
+        short = str(getattr(game, "short_name", "") or game_id)
+        return self.delivery.build_ack_one_rows(
+            entries,
+            game_entry=(
+                f"{short[:4]}{ACK_GAME_LABEL_SUFFIX}",
+                {"ack_game": game_id},
+            ),
+        )
     @staticmethod
     def _button_data(event: AstrMessageEvent) -> Any:
         """取这次按钮点击带回的回调数据；平台/版本不提供时返回 None。"""

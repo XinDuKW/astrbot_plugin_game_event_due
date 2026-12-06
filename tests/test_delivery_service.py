@@ -20,7 +20,8 @@ from astrbot_plugin_game_event_due.sources.base import GAME_TIMEZONE, Activity
 from astrbot_plugin_game_event_due.sources.sra import SRA_GAMES
 
 NOW = datetime(2026, 11, 8, 10, 0, tzinfo=GAME_TIMEZONE)
-SETTINGS = MessageSettings()
+# 这些用例验证的是合并转发与封面链路，卡片模式会绕过转发，显式关掉
+SETTINGS = MessageSettings(render_as_card=False)
 GAMES = {game.game_id: game for game in SRA_GAMES}
 UMO = "aiocqhttp:FriendMessage:123456"
 ACK_HINT = "（回一句「/我已知晓」就不会再催你了）"
@@ -182,7 +183,7 @@ def test_urgent_forward_on_qq_official_falls_back_to_plain_message():
 def test_send_parts_on_qq_official_never_builds_forward_nodes():
     context = FakeContext()
     service = ActivityDeliveryService(context, SETTINGS, resolver=None)
-    settings = MessageSettings(use_forward_node=True)
+    settings = MessageSettings(use_forward_node=True, render_as_card=False)
     ok = asyncio.run(
         service.send_parts(
             "qq_official:GroupMessage:g1",

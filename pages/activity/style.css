@@ -596,6 +596,38 @@ select:disabled {
   color: var(--text-muted);
 }
 
+/* 卡片模式下「带按钮怎么办」的两个互斥选项 */
+.tmpl-radio-group {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-alt);
+}
+
+.tmpl-radio {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 0;
+  cursor: pointer;
+}
+
+.tmpl-radio input[type="radio"] {
+  margin-top: 2px;
+  flex: 0 0 auto;
+}
+
+.tmpl-radio-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tmpl-radio-text strong {
+  font-weight: 500;
+  font-size: 13px;
+}
+
 .tmpl-toggle {
   align-items: flex-start;
 }
@@ -658,7 +690,140 @@ select:disabled {
   font-size: 12px;
   color: var(--text-muted);
 }
+/* 预览 / 原文 切换：两个视图看的是同一条消息，原文用来验收段类型和真实文本 */
 
+.tmpl-tabs {
+  grid-column: 1 / -1;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  gap: 6px;
+  padding-bottom: 4px;
+  background: var(--panel-alt);
+}
+
+.tmpl-tab {
+  padding: 5px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tmpl-tab:hover {
+  color: var(--text);
+}
+
+.tmpl-tab.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.raw-pane {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.raw-block,
+.raw-node {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+}
+
+.raw-node-head {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.raw-seg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.raw-seg-head {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.raw-seg-body {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--panel-alt);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.raw-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* 原文里的图片段：直接给真图，方便当场看清封面裁切有没有问题 */
+
+.raw-img-wrap {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--panel-alt);
+}
+
+.raw-img {
+  display: block;
+  width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+}
+
+/* 原文里的 Markdown 段：按富文本画，原始文本收进 details */
+
+.raw-rich {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel-alt);
+}
+
+.raw-detail summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.raw-detail[open] summary {
+  margin-bottom: 4px;
+}
+
+.raw-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.raw-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-alt);
+  font-size: 12px;
+}
 /* 紧急提醒模拟：占满整行，内部再分左右两栏 */
 
 .tmpl-urgent {

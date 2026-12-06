@@ -598,6 +598,31 @@ const TEMPLATE_FIELDS = [
     group: "基础",
     items: [
       {
+        key: "render_as_card",
+        label: "整条消息渲染成一张图",
+        hint: "所有文字和封面合成一张卡片，一条消息就是一张图。",
+        type: "switch",
+      },
+      {
+        key: "card_button_mode",
+        label: "带按钮的消息怎么办（二选一）",
+        hint: "卡片里放不下按钮，只能选一条路。",
+        type: "radioGroup",
+        cardOnly: true,
+        options: [
+          {
+            value: "markdown",
+            label: "回退成 Markdown 消息",
+            hint: "不画卡片、也不发图片文件，封面走内嵌链接，按钮跟着这条消息一起发。",
+          },
+          {
+            value: "split",
+            label: "卡片一条，按钮另一条",
+            hint: "图和按钮分成两条消息发。QQ 的图片消息不渲染按钮，只能拆开。",
+          },
+        ],
+      },
+      {
         key: "use_forward_node",
         label: "使用合并转发",
         hint: "关闭后按游戏合并成一条普通消息；开启后每个活动一个转发节点。",
@@ -744,6 +769,8 @@ const templateState = {
   gameId: "",
   urgentGames: 3,
   timer: null,
+  view: "bubble",
+  lastPreview: null,
 };
 
 templateState.elements = {
@@ -777,6 +804,34 @@ function renderField(item) {
         : "",
       "  </span>",
       "</label>",
+    ].join("");
+  }
+  if (item.type === "radioGroup") {
+    const options = (item.options || [])
+      .map((option) => {
+        const checked = String(value || "") === option.value ? " checked" : "";
+        return [
+          '<label class="tmpl-radio">',
+          '  <input type="radio" name="tmpl-' + item.key + '" value="' +
+            escapeHtml(option.value) + '" data-tmpl-field="' + item.key + '"' + checked + " />",
+          '  <span class="tmpl-radio-text">',
+          "    <strong>" + escapeHtml(option.label) + "</strong>",
+          option.hint
+            ? '    <span class="field-hint">' + escapeHtml(option.hint) + "</span>"
+            : "",
+          "  </span>",
+          "</label>",
+        ].join("");
+      })
+      .join("");
+    return [
+      '<div class="field-group tmpl-radio-group">',
+      '  <label class="field-label">' + escapeHtml(item.label) + "</label>",
+      item.hint
+        ? '  <span class="field-hint">' + escapeHtml(item.hint) + "</span>"
+        : "",
+      options,
+      "</div>",
     ].join("");
   }
   if (item.type === "select") {
@@ -986,12 +1041,15 @@ function renderTemplateControls() {
   const markdownForced = !!(
     templateState.values && templateState.values.markdown_mode === "on"
   );
+  const cardOn = !!(templateState.values && templateState.values.render_as_card);
   const sections = TEMPLATE_FIELDS.map((section) => {
     const items = section.items.filter(
       (item) =>
         !(markdownForced && item.notMarkdown) &&
         // onlyMarkdown 的项只在强制 Markdown 下才有意义
-        !(item.onlyMarkdown && !markdownForced),
+        !(item.onlyMarkdown && !markdownForced) &&
+        // 卡片关着的时候，子菜单没有意义
+        !(item.cardOnly && !cardOn),
     );
     return [
       '<section class="tmpl-group">',
@@ -1020,6 +1078,17 @@ function bindTemplateInputs() {
         : "input";
       node.addEventListener(eventName, scheduleTemplatePreview);
     });
+  // 「整条消息渲染成一张图」一开一关，下面的二选一要跟着展开/收起
+  const cardToggle = templateState.elements.controls.querySelector(
+    '[data-tmpl-field="render_as_card"]',
+  );
+  if (cardToggle) {
+    cardToggle.addEventListener("change", () => {
+      templateState.values = collectTemplateValues();
+      renderTemplateControls();
+      scheduleTemplatePreview();
+    });
+  }
   const gameSelect = document.getElementById("tmpl-game");
   if (gameSelect) {
     gameSelect.addEventListener("change", () => {
@@ -1047,6 +1116,7 @@ function collectTemplateValues() {
     .forEach((node) => {
       const key = node.dataset.tmplField;
       if (!key) return;
+      if (node.type === "radio" && !node.checked) return;
       values[key] = node.type === "checkbox" ? node.checked : node.value;
     });
   const headMode = document.getElementById("tmpl-markdown-mode");
@@ -1337,10 +1407,167 @@ templateState.elements.preview.addEventListener("scroll", updateTemplateScrollHi
 });
 
 templateState.elements.preview.addEventListener("click", (event) => {
-  if (event.target.closest("#tmpl-scroll-hint")) scrollTemplateToUrgent();
+  if (event.target.closest("#tmpl-scroll-hint")) {
+    scrollTemplateToUrgent();
+    return;
+  }
+  const tab = event.target.closest("[data-view]");
+  if (!tab) return;
+  const view = tab.getAttribute("data-view") === "raw" ? "raw" : "bubble";
+  if (view === templateState.view) return;
+  templateState.view = view;
+  renderTemplatePreview(templateState.lastPreview || {});
 });
 
+function renderPreviewTabs() {
+  const current = templateState.view === "raw" ? "raw" : "bubble";
+  const tabs = [
+    ["bubble", "预览"],
+    ["raw", "原文"],
+  ];
+  return (
+    '<div class="tmpl-tabs">' +
+    tabs
+      .map(
+        (item) =>
+          '<button type="button" class="tmpl-tab' +
+          (item[0] === current ? " is-active" : "") +
+          '" data-view="' +
+          item[0] +
+          '">' +
+          item[1] +
+          "</button>",
+      )
+      .join("") +
+    "</div>"
+  );
+}
+
+// 「原文」视图：不画气泡，逐段摊开真实要发的内容。文本段保留换行（pre），
+// 图片段直接给真图 + 原始地址，Markdown 段按富文本渲染并附原始文本，
+// 按钮行摊成一排 chip —— 验收时看的就是这个，别再靠模拟气泡猜。
+const RAW_SEGMENT_LABELS = {
+  text: "文本",
+  image: "图片",
+  markdown: "Markdown",
+  buttons: "按钮行",
+};
+
+function renderRawButtonRow(segment) {
+  const labels = String((segment && segment.text) || "")
+    .split("｜")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (!labels.length) return "";
+  return (
+    '<div class="raw-buttons">' +
+    labels
+      .map((label) => '<span class="raw-btn">' + escapeHtml(label) + "</span>")
+      .join("") +
+    "</div>"
+  );
+}
+
+function renderRawSegmentBody(segment) {
+  const type = (segment && segment.type) || "text";
+  const body = (segment && segment.text) || "";
+  if (type === "image") {
+    return [
+      '<div class="raw-img-wrap">',
+      '  <img class="raw-img" src="' +
+        escapeHtml(body) +
+        '" alt="图片段" loading="lazy" referrerpolicy="no-referrer" />',
+      "</div>",
+      '<pre class="raw-seg-body">' + escapeHtml(body) + "</pre>",
+    ].join("");
+  }
+  if (type === "markdown") {
+    return [
+      '<div class="raw-rich">' + renderMarkdownLines(body) + "</div>",
+      '<details class="raw-detail">',
+      "  <summary>原始 Markdown</summary>",
+      '  <pre class="raw-seg-body">' + escapeHtml(body) + "</pre>",
+      "</details>",
+    ].join("");
+  }
+  if (type === "buttons") return renderRawButtonRow(segment);
+  return '<pre class="raw-seg-body">' + escapeHtml(body) + "</pre>";
+}
+
+function renderRawSegments(segments) {
+  return (segments || [])
+    .map((segment, index) => {
+      const type = (segment && segment.type) || "text";
+      return [
+        '<div class="raw-seg">',
+        '  <span class="raw-seg-head">[' +
+          (index + 1) +
+          "] " +
+          (RAW_SEGMENT_LABELS[type] || type) +
+          "</span>",
+        renderRawSegmentBody(segment),
+        "</div>",
+      ].join("");
+    })
+    .join("");
+}
+
+function renderRawNode(node) {
+  const segments = (node && node.segments) || [];
+  return [
+    '<div class="raw-node">',
+    '  <div class="raw-node-head">节点「' +
+      escapeHtml((node && node.name) || "") +
+      "」 · " +
+      segments.length +
+      " 段</div>",
+    renderRawSegments(segments),
+    "</div>",
+  ].join("");
+}
+
+// 主模板与紧急提醒共用：按当前 pane 决定摊 plain、markdown 还是转发节点
+function renderRawBody(raw, pane) {
+  const data = raw || {};
+  if (pane.forwardEnabled) {
+    const nodes = data.forward || [];
+    return nodes.length
+      ? nodes.map(renderRawNode).join("")
+      : '<p class="raw-empty">当前预览没有可展示的转发节点。</p>';
+  }
+  const segments = (pane.style === "markdown" ? data.markdown : data.plain) || [];
+  return segments.length
+    ? '<div class="raw-block">' + renderRawSegments(segments) + "</div>"
+    : '<p class="raw-empty">当前预览没有可展示的消息段。</p>';
+}
+
+function renderRawPreview(preview, pane) {
+  const raw = (preview && preview.raw) || {};
+  const parts = [
+    '<div class="raw-pane">',
+    '  <div class="tmpl-pane-title">' + escapeHtml(pane.title) + " · 原文</div>",
+    '  <p class="field-hint">这是真正要发出去的消息，按段列出来：文本段原样保留换行，图片段直接显示真图（真实发送会下载压缩成上限 720px 的 JPEG，超预算时降级成「封面：链接」），Markdown 段按富文本渲染、原始文本收在下面。</p>',
+    renderRawBody(raw, pane),
+  ];
+  const urgent = preview && preview.urgent;
+  if (urgent && urgent.raw) {
+    parts.push('  <div class="tmpl-pane-title">紧急提醒（私聊） · 原文</div>');
+    parts.push(renderRawBody(urgent.raw, pane));
+  }
+  parts.push("</div>");
+  return parts.join("");
+}
 function renderTemplatePreview(preview) {
+  templateState.lastPreview = preview || {};
+  if (templateState.view === "raw") {
+    templateState.elements.preview.innerHTML = [
+      renderPreviewTabs(),
+      renderRawPreview(preview || {}, effectivePane(preview)),
+    ].join("");
+    updateTemplateScrollHint();
+    renderHeadExtra();
+    return;
+  }
   const pane = effectivePane(preview);
   const body =
     pane.style === "markdown"
@@ -1349,6 +1576,7 @@ function renderTemplatePreview(preview) {
         ? renderForwardBubble(preview)
         : renderPlainBubble(preview);
   templateState.elements.preview.innerHTML = [
+    renderPreviewTabs(),
     '<div class="tmpl-pane">',
     '  <div class="tmpl-pane-title">' + escapeHtml(pane.title) + "</div>",
     body,

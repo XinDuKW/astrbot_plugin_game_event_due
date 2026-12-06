@@ -128,7 +128,7 @@ def test_plain_style_still_emits_image_parts() -> None:
 
 def test_message_style_follows_platform_and_mode() -> None:
     service = ActivityDeliveryService(FakeContext(), MessageSettings())
-    auto = MessageSettings()
+    auto = MessageSettings(render_as_card=False)
     assert service.message_style("qq_official:FriendMessage:abc", auto) == STYLE_MARKDOWN
     assert service.message_style("aiocqhttp:GroupMessage:1", auto) == STYLE_PLAIN
     forced = replace(auto, markdown_mode=MARKDOWN_MODE_ON)
@@ -139,7 +139,7 @@ def test_message_style_follows_platform_and_mode() -> None:
 
 def test_markdown_disables_forwarding() -> None:
     service = ActivityDeliveryService(FakeContext(), MessageSettings())
-    auto = MessageSettings()
+    auto = MessageSettings(render_as_card=False)
     assert service._can_forward("aiocqhttp:GroupMessage:1", auto) is True
     assert service._can_forward("qq_official:GroupMessage:abc", auto) is False
     forced = replace(auto, markdown_mode=MARKDOWN_MODE_ON)

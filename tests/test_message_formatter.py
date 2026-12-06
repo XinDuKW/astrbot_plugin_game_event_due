@@ -924,6 +924,96 @@ def test_template_preview_without_activities_explains_empty():
     assert preview["forward"]["nodes"] == []
     assert preview["forward"]["footer"] == "查看 1 条转发消息"
 
+def test_template_preview_raw_segments_mirror_what_is_sent():
+    activities = [
+        make_activity("甲", activity_id="a", end=timedelta(hours=5), cover=COVER),
+        make_activity("乙", activity_id="b", end=timedelta(days=2), cover=""),
+    ]
+    preview = build_template_preview(GAME, activities, NOW, SETTINGS)
+    raw = preview["raw"]
+
+    # 首段是消息头，后面按 sections 顺序铺开，图片段紧跟在它所属的活动之后
+    assert raw["plain"][0] == {"type": "text", "text": preview["plain"]["header"]}
+    kinds = [segment["type"] for segment in raw["plain"]]
+    assert kinds == ["text", "text", "text", "image", "text", "text"]
+    activity_text = raw["plain"][2]["text"]
+    assert activity_text == "\n".join(preview["plain"]["sections"][1]["lines"])
+    assert raw["plain"][3]["text"] == COVER
+
+    # Markdown 模式整条消息只有一段；段类型是 markdown，前端据此渲染富文本
+    assert raw["markdown"] == [
+        {"type": "markdown", "text": preview["markdown"]["text"]}
+    ]
+
+# ---- 合并转发的原文 ----
+
+
+def test_template_preview_raw_forward_matches_nodes():
+    activities = [
+        make_activity("甲", activity_id="a", end=timedelta(hours=5), cover=COVER),
+        make_activity("乙", activity_id="b", end=timedelta(days=2), cover=""),
+    ]
+    preview = build_template_preview(GAME, activities, NOW, SETTINGS)
+    raw_forward = preview["raw"]["forward"]
+
+    # 第一个是标题节点，名字跟线上一致，正文是分段标题那一行
+    assert raw_forward[0]["name"] == preview["short_name"]
+    assert raw_forward[0]["segments"] == [
+        {"type": "text", "text": preview["forward"]["title_node"]["lines"][0]}
+    ]
+    # 其余节点与 forward.nodes 一一对应：文本段 + 有封面才追加图片段
+    assert len(raw_forward) == len(preview["forward"]["nodes"]) + 1
+    for raw_node, node in zip(raw_forward[1:], preview["forward"]["nodes"], strict=True):
+        assert raw_node["name"] == node["name"]
+        assert raw_node["segments"][0]["text"] == "\n".join(node["lines"])
+        if node["image"]:
+            assert raw_node["segments"][-1] == {"type": "image", "text": node["image"]}
+        else:
+            assert all(seg["type"] == "text" for seg in raw_node["segments"])
+
+
+def test_template_preview_raw_without_activities_still_has_header():
+    preview = build_template_preview(GAME, [], NOW, SETTINGS)
+    raw = preview["raw"]
+    assert raw["plain"] == [
+        {"type": "text", "text": preview["plain"]["header"]},
+        {"type": "text", "text": preview["plain"]["sections"][0]["text"]},
+    ]
+    assert len(raw["forward"]) == 1
+
+
+def test_urgent_preview_raw_summary_mode_lists_buttons():
+    # 活动数达到 detail_min 时真正发的是摘要，原文也只能是摘要 + 按钮行
+    preview = build_urgent_preview(SRA_GAMES, NOW, SETTINGS, count=3)
+    raw = preview["raw"]["plain"]
+
+    assert raw[0] == {"type": "text", "text": preview["headline"]}
+    assert raw[1]["text"] in preview["summary_lines"]
+    assert raw[-1]["type"] == "buttons"
+    for label in preview["detail_buttons"]:
+        assert label in raw[-1]["text"]
+    assert preview["ack_label"] in raw[-1]["text"]
+    # 转发形态跟 nodes 对齐；markdown 段标成 markdown
+    assert [node["name"] for node in preview["raw"]["forward"]] == [
+        node["name"] for node in preview["nodes"]
+    ]
+    assert preview["raw"]["markdown"][0]["type"] == "markdown"
+
+
+def test_urgent_preview_raw_detail_mode_lists_each_activity():
+    # 活动数不到 detail_min 时走逐条详情，原文里每个活动各一段，没有按钮行
+    preview = build_urgent_preview(
+        SRA_GAMES, NOW, SETTINGS, count=2, detail_min=99
+    )
+    raw = preview["raw"]["plain"]
+
+    assert raw[0] == {"type": "text", "text": preview["headline"]}
+    assert all(segment["type"] != "buttons" for segment in raw)
+    texts = [segment["text"] for segment in raw if segment["type"] == "text"]
+    blocks = [block for game in preview["games"] for block in game["blocks"]]
+    assert blocks
+    for block in blocks:
+        assert "\n".join(block["lines"]) in texts
 
 def test_urgent_preview_simulates_several_games_at_once():
     preview = build_urgent_preview(SRA_GAMES, NOW, SETTINGS, count=3)

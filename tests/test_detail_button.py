@@ -237,6 +237,7 @@ class StubDelivery:
         self.buttons = buttons
         self.sent: list[dict] = []
         self.detail_entries: list[list] = []
+        self.ack_one_entries: list[dict] = []
         self.forwarded = 0
 
     def supports_button(self, umo: str) -> bool:
@@ -259,6 +260,14 @@ class StubDelivery:
             all_entry=all_entry,
         )
 
+    def build_ack_one_rows(self, entries, *, game_entry=None):
+        entries = list(entries)
+        # 单独记一份：活动级按钮的 entries 跟「看详情」那套不是同一回事
+        self.ack_one_entries.append({"entries": entries, "game": game_entry})
+        return ActivityDeliveryService.build_ack_one_rows(
+            entries, game_entry=game_entry
+        )
+
     async def send_parts(self, umo, parts, settings=None, **kwargs) -> bool:
         self.sent.append({"umo": umo, "parts": parts, "settings": settings, **kwargs})
         return True
@@ -266,6 +275,17 @@ class StubDelivery:
     async def send_urgent_forward(self, *args, **kwargs) -> bool:
         self.forwarded += 1
         return True
+
+
+def detail_button_ids(call: dict) -> list[str]:
+    """只挑「看详情」那一族按钮；活动级的「别再催」不算摘要按钮。"""
+    rows = call.get("extra_rows") or []
+    return [
+        button.id
+        for row in rows
+        for button in row.buttons
+        if button.id.startswith(DETAIL_BUTTON_ID)
+    ]
 
 
 def build_polling(
@@ -346,7 +366,14 @@ def test_two_activities_still_send_full_detail():
     delivery = StubDelivery()
     deliver(delivery, fetched)
     call = delivery.sent[0]
-    assert not call.get("extra_rows")
+    # 已经全量发了详情，就不需要「看详情」按钮；但每个活动仍各挂一个「别再催」
+    assert not detail_button_ids(call)
+    assert len(call["extra_rows"]) == 1
+    buttons = call["extra_rows"][0].buttons
+    assert [button.action.data for button in buttons] == [
+        {"ack_uid": "sr|sr-无音消除"},
+        {"ack_uid": "ww|ww-签到奖励"},
+    ]
     text = "".join(part.value for part in call["parts"] if part.kind == PART_TEXT)
     assert "无音消除" in text and "签到奖励" in text
 
@@ -359,7 +386,8 @@ def test_summary_disabled_by_config_sends_full_detail():
     delivery = StubDelivery()
     deliver(delivery, fetched, urgent=UrgentDmSettings(enabled=True, detail_button=False))
     call = delivery.sent[0]
-    assert not call.get("extra_rows")
+    assert not detail_button_ids(call)
+    assert len(call["extra_rows"]) == 1
     text = "".join(part.value for part in call["parts"] if part.kind == PART_TEXT)
     assert "无音消除" in text
 
@@ -386,7 +414,9 @@ def test_detail_min_can_be_raised_to_keep_full_messages():
     delivery = StubDelivery()
     deliver(delivery, fetched, urgent=UrgentDmSettings(enabled=True, detail_min=5))
     call = delivery.sent[0]
-    assert not call.get("extra_rows")
+    assert not detail_button_ids(call)
+    assert len(call["extra_rows"]) == 1
+    assert len(call["extra_rows"][0].buttons) == 3
 
 
 

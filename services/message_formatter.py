@@ -72,6 +72,22 @@ COVER_MODE_IMAGE = "image"
 COVER_MODES = (COVER_MODE_OFF, COVER_MODE_LINK, COVER_MODE_IMAGE)
 DEFAULT_COVER_MODE = COVER_MODE_IMAGE
 
+# 把整条消息（文字 + 全部封面）渲染成一张图。开启后优先于 markdown 排版与
+# 合并转发：一张图就是一条消息，不管这轮有几个游戏、多少个活动。
+DEFAULT_RENDER_AS_CARD = True
+
+# 「整条消息渲染成一张图」碰上带按钮的消息时，只能二选一：
+# markdown —— 不画卡片，改用 markdown 消息，封面以内嵌链接出现，按钮跟着这条消息一起发
+# split —— 画卡片（图一条），按钮另发一条（QQ 的图片消息不渲染键盘，实测无按钮）
+CARD_BUTTON_MODE_MARKDOWN = "markdown"
+CARD_BUTTON_MODE_SPLIT = "split"
+CARD_BUTTON_MODES: tuple[str, ...] = (CARD_BUTTON_MODE_MARKDOWN, CARD_BUTTON_MODE_SPLIT)
+DEFAULT_CARD_BUTTON_MODE = CARD_BUTTON_MODE_MARKDOWN
+# 私聊里用来验证按钮通路的指令；可被配置覆盖，留空即关闭
+DEFAULT_BUTTON_TEST_COMMAND = "/按钮测试"
+# 私聊里直接预览「一条消息画成一张图」的指令
+DEFAULT_CARD_TEST_COMMAND = "/图片测试"
+
 # ---- 消息渲染风格 ----
 # 同一个活动块有两种写法：plain 是给 onebot 之类普通消息用的纯文本，markdown
 # 是给 QQ 官方机器人用的。官方机器人的适配器默认把纯文本塞进 msg_type=2 的
@@ -249,6 +265,10 @@ class MessageSettings:
 
     include_description: bool = False
     cover_mode: str = DEFAULT_COVER_MODE
+    # 整条消息渲染成一张图（Pillow 自绘），取代「文字 + 多张封面」
+    render_as_card: bool = DEFAULT_RENDER_AS_CARD
+    # 带按钮的消息怎么办：见 CARD_BUTTON_MODES
+    card_button_mode: str = DEFAULT_CARD_BUTTON_MODE
     include_tags: bool = True
     include_extra_times: bool = True
     single_message_per_game: bool = True
@@ -302,6 +322,15 @@ def normalize_markdown_cover_limit(value: object) -> int:
     return max(0, min(MARKDOWN_COVER_LIMIT_MAX, limit))
 
 
+def normalize_card_button_mode(value: object) -> str:
+    """带按钮时走哪条路；认不出的值退回默认的 markdown 分支。"""
+
+    text = str(value or "").strip().lower()
+    if text in CARD_BUTTON_MODES:
+        return text
+    return DEFAULT_CARD_BUTTON_MODE
+
+
 def normalize_cover_mode(value: object) -> str:
     """把配置值规范化为封面模式，并兼容旧版布尔开关。"""
     if isinstance(value, bool):
@@ -342,6 +371,19 @@ def normalize_markdown_mode(value: object) -> str:
     text = legacy.get(text, text)
     return text if text in MARKDOWN_MODES else DEFAULT_MARKDOWN_MODE
 
+
+def match_test_command(text: str, command: str) -> bool:
+    """比对一条消息是不是某个可配置指令。
+
+    忽略开头斜杠、首尾空白与英文字母大小写，这样把指令改成 ``按钮测试``
+    还是 ``/按钮测试`` 都能命中。留空视为没有配置。
+    """
+
+    def normalize(value: object) -> str:
+        return str(value or "").strip().lstrip("/").strip().lower()
+
+    expected = normalize(command)
+    return bool(expected) and normalize(text) == expected
 
 def normalize_game_aliases(value: object) -> tuple[tuple[str, str], ...]:
     """解析「代号=显示名」的游戏别名，例如 sr=星铁 / arknights:舟游。
