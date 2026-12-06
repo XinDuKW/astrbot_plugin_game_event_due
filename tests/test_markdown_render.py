@@ -21,6 +21,7 @@ from astrbot_plugin_game_event_due.services.message_formatter import (
     build_activity_block,
     build_overview_parts,
     build_reminder_parts,
+    markdown_image,
     normalize_markdown_cover_limit,
     normalize_markdown_mode,
     parts_to_text,
@@ -90,7 +91,7 @@ def test_markdown_activity_block_has_no_image_part() -> None:
     assert "🟥" in text
     assert "（剩余 5小时" in text
     assert "[详情](https://example.com/a%20b)" in text
-    assert "[封面图](https://example.com/cover.png)" in text
+    assert "![封面图 #0 #0](https://example.com/cover.png)" in text
     assert "开始：" in text
 
 
@@ -157,7 +158,7 @@ def test_markdown_embeds_public_cover_as_image() -> None:
             make_activity(), ("new",), NOW, MessageSettings(), style=STYLE_MARKDOWN
         )
     )
-    assert "![封面图](https://example.com/cover.png)" in text
+    assert "![封面图 #0 #0](https://example.com/cover.png)" in text
 
 
 def test_markdown_cover_falls_back_to_link_for_local_path() -> None:
@@ -198,10 +199,10 @@ def test_markdown_cover_limit_embeds_only_the_first_cover() -> None:
         style=STYLE_MARKDOWN,
     )
     text = parts_to_text(parts)
-    assert "![封面图](https://example.com/1.png)" in text
-    assert "![封面图](https://example.com/2.png)" not in text
+    assert "![封面图 #0 #0](https://example.com/1.png)" in text
+    assert "![封面图 #0 #0](https://example.com/2.png)" not in text
     assert "[封面图](https://example.com/2.png)" in text
-    assert "![封面图](https://example.com/3.png)" not in text
+    assert "![封面图 #0 #0](https://example.com/3.png)" not in text
 
 
 def test_markdown_cover_limit_zero_uses_links_only() -> None:
@@ -231,9 +232,9 @@ def test_markdown_cover_limit_can_be_raised() -> None:
             style=STYLE_MARKDOWN,
         )
     )
-    assert "![封面图](https://example.com/1.png)" in text
-    assert "![封面图](https://example.com/2.png)" in text
-    assert "![封面图](https://example.com/3.png)" not in text
+    assert "![封面图 #0 #0](https://example.com/1.png)" in text
+    assert "![封面图 #0 #0](https://example.com/2.png)" in text
+    assert "![封面图 #0 #0](https://example.com/3.png)" not in text
     assert "[封面图](https://example.com/3.png)" in text
 
 
@@ -244,3 +245,16 @@ def test_normalize_markdown_cover_limit_clamps() -> None:
     assert normalize_markdown_cover_limit(999) == MARKDOWN_COVER_LIMIT_MAX
     assert normalize_markdown_cover_limit("乱写") == DEFAULT_MARKDOWN_COVER_LIMIT
     assert DEFAULT_MARKDOWN_COVER_LIMIT == 1
+
+def test_markdown_image_keeps_size_annotation() -> None:
+    # QQ 开放平台的图片语法是 ![alt #宽px #高px](url)：漏了尺寸客户端渲染不出图
+    text = parts_to_text(
+        build_activity_block(
+            make_activity(), ("new",), NOW, MessageSettings(), style=STYLE_MARKDOWN
+        )
+    )
+    assert "![封面图 #0 #0](" in text
+    assert markdown_image("封面图", "https://example.com/c.png", "720px 405px") == (
+        "![封面图 #720px #405px](https://example.com/c.png)"
+    )
+    assert markdown_image("封面图", "/local/c.png") == "[封面图](/local/c.png)"

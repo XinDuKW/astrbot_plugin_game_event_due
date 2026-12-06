@@ -96,6 +96,10 @@ MARKDOWN_ACTIVITY_SEPARATOR = "***"
 DEFAULT_MARKDOWN_COVER_LIMIT = 1
 MARKDOWN_COVER_LIMIT_MAX = 20
 
+# markdown 内嵌图片的尺寸标注。QQ 开放平台的语法是 `![alt #宽px #高px](url)`，
+# 漏掉尺寸客户端就渲染不出图；`0 0` 表示按原图比例自适应，不写死分辨率。
+DEFAULT_MARKDOWN_IMAGE_SIZE = "0 0"
+
 # ---- 剩余时间视觉标记 ----
 
 # 配置里可以直接写 emoji，也可以写颜色名，这里做一层映射
@@ -473,16 +477,23 @@ def markdown_link(label: str, url: str) -> str:
     return f"[{safe_label}]({_md_url(url)})"
 
 
-def markdown_image(alt: str, url: str) -> str:
+def markdown_image(alt: str, url: str, size: str = DEFAULT_MARKDOWN_IMAGE_SIZE) -> str:
     """生成 markdown 内嵌图片。
 
     只有公网 http(s) 地址才真的嵌图（QQ 官方机器人会自己下载转存，取不到就
     静默丢图）；本地路径或相对地址没有下载入口，退回成普通链接。
+
+    图片必须带尺寸标注：QQ 开放平台的语法是 ``![alt #宽px #高px](url)``，
+    不给尺寸时客户端拿不到宽高，整张图不渲染（表现为「封面没出现」）。
+    默认 ``0 0`` 表示按原图比例自适应，不受具体分辨率影响。
     """
     target = str(url or "").strip()
     if not target.lower().startswith(("http://", "https://")):
         return markdown_link(alt, url)
     safe_alt = str(alt or "").replace("[", "［").replace("]", "］")
+    dims = " ".join(f"#{token}" for token in str(size or "").split())
+    if dims:
+        safe_alt = f"{safe_alt} {dims}"
     return f"![{safe_alt}]({_md_url(target)})"
 
 

@@ -1134,8 +1134,9 @@ function inlineMarkdown(value) {
   return (
     escapeHtml(value)
       // 图片必须排在链接前面，否则 ![]() 里的 []() 会先被链接规则吃掉
+      // 尺寸标注（alt 里的 #0 #0）只是给 QQ 客户端用的，预览里剥掉
       .replace(
-        /!\[([^\]]*)\]\(([^)\s]+)\)/g,
+        /!\[([^\]]*?)(?:\s+#[^\s#]+\s+#[^\s#]+)?\]\(([^)\s]+)\)/g,
         '<img class="qq-md-image" src="$2" alt="$1" loading="lazy" referrerpolicy="no-referrer" />',
       )
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
