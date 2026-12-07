@@ -299,7 +299,7 @@ def build_renew_reply(card: MonthlyCard, now: datetime, count: int, days: int) -
     when = card.expire.astimezone(GAME_TIMEZONE).strftime("%Y-%m-%d")
     return "\n".join([
         f"✅ {card.name} 已续 {count} 张（{days * count} 天）",
-        f"新到期：{when}（还剩 {left} 天）",
+        f"当前剩余 {left} 天，到期日 {when}",
     ])
 
 

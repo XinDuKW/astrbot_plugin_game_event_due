@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -244,6 +244,37 @@ def normalize_targets(value: Any) -> tuple[str, ...]:
         result.append(text)
     return tuple(result[:MAX_TARGETS])
 
+
+def split_umo_platform(umo: str) -> str:
+    """UMO 的第一段是平台 id（AstrBot 里给适配器起的名字，不是适配器类型）。"""
+    return str(umo or "").split(":", 1)[0].strip()
+
+
+def plan_config_import(
+    configured: Sequence[str],
+    existing: Collection[str],
+    known_platforms: Collection[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """决定把插件配置里的哪些私聊目标补进管理列表。
+
+    早期版本只在 _conf_schema.json 里留了这个配置项，却没接到投递逻辑上，
+    所以老配置从来没生效过。现在启动时补一次：已经在管理列表里的不重复加，
+    平台已经不在 AstrBot 里的（换过适配器、删过机器人）跳过并交给调用方警告。
+
+    返回 (要导入的目标, 因平台不存在而跳过的目标)。
+    """
+    known = {str(name).strip().casefold() for name in known_platforms if str(name).strip()}
+    imported: list[str] = []
+    skipped: list[str] = []
+    for umo in normalize_targets(configured):
+        if umo in existing:
+            continue
+        platform = split_umo_platform(umo).casefold()
+        if not platform or platform not in known:
+            skipped.append(umo)
+            continue
+        imported.append(umo)
+    return tuple(imported), tuple(skipped)
 
 def normalize_games(value: Any) -> tuple[str, ...]:
     """限定参与私聊提醒的游戏代号。"""

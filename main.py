@@ -27,7 +27,6 @@ from .services.delivery_service import (
     DETAIL_ALL,
     DETAIL_ALL_LABEL,
     DETAIL_MAX_BUTTONS,
-    MONTHLY_CARD_BUTTON_ID,
     ActivityDeliveryService,
 )
 from .services.message_formatter import (
@@ -96,6 +95,7 @@ from .services.reminder_service import (
 )
 from .services.subscription_service import (
     BIND_CODE_TTL_MINUTES,
+    URGENT_SEED_KEY,
     SubscriptionService,
     resolve_message_settings,
     resolve_policy,
@@ -122,6 +122,7 @@ from .services.urgent_dm_service import (
     normalize_targets,
     parse_quiet_hours,
     parse_target_settings,
+    plan_config_import,
     private_dm_blocked_hint,
     target_settings,
 )
@@ -731,8 +732,65 @@ class GameActivityPlugin(Star):
         logger.info(
             f"游戏活动日历插件初始化中，已启用 {len(self.registry.games)} 款游戏"
         )
+        await self._import_configured_targets()
         await self.polling.start(immediate=self.refresh_on_start)
         logger.info("游戏活动日历插件初始化完成")
+
+    async def _import_configured_targets(self) -> None:
+        """把配置里填过的私聊目标补进管理列表，只补一次。
+
+        早期版本只在配置里留了这个位置、没接到投递逻辑上，填了也不生效；现在
+        启动时补一次，让老配置真正用起来。之后以管理页为准——用户删掉的目标
+        不能每次重启又被塞回来，所以补完就记一个标记。
+
+        平台已经不存在的目标（换过适配器、删过机器人）直接跳过并警告，否则会
+        变成一条永远发不出去、每轮都失败的僵尸目标。
+        """
+        configured = tuple(self.urgent_dm.targets or ())
+        if not configured:
+            return
+        if await self._get_kv_data(URGENT_SEED_KEY, ""):
+            return
+        known = self._known_platform_ids()
+        if known is None:
+            # 拿不到平台列表就别乱导，下次启动再试
+            return
+        data = await self.subscriptions.get_urgent_dm()
+        imported, skipped = plan_config_import(configured, data, known)
+        if not imported and not skipped:
+            await self._put_kv_data(URGENT_SEED_KEY, "1")
+            return
+        for umo in imported:
+            SubscriptionService.upsert_urgent_target(data, umo, note="来自插件配置")
+        if imported:
+            await self.subscriptions.save_urgent_dm(data)
+            logger.info(f"已把配置里的 {len(imported)} 个私聊提醒目标导入管理列表")
+        for umo in skipped:
+            logger.warning(f"配置里的私聊提醒目标所在平台已不存在，已跳过: {umo}")
+        await self._put_kv_data(URGENT_SEED_KEY, "1")
+
+    def _known_platform_ids(self) -> set[str] | None:
+        """当前 AstrBot 里所有平台实例的 id（小写）；读不到返回 None。"""
+        manager = getattr(self.context, "platform_manager", None)
+        getter = getattr(manager, "get_insts", None)
+        if not callable(getter):
+            return None
+        try:
+            insts = getter() or []
+        except Exception as exc:  # pragma: no cover - 取决于 AstrBot 版本
+            logger.warning(f"读取平台列表失败，暂不导入配置里的私聊目标: {exc}")
+            return None
+        known: set[str] = set()
+        for inst in insts:
+            meta_getter = getattr(inst, "meta", None)
+            try:
+                meta = meta_getter() if callable(meta_getter) else None
+            except Exception:  # pragma: no cover - 单个适配器自身报错
+                continue
+            platform_id = str(getattr(meta, "id", "") or "").strip().casefold()
+            if platform_id:
+                known.add(platform_id)
+        return known
 
     async def terminate(self):
         await self.polling.stop()
@@ -1722,7 +1780,8 @@ class GameActivityPlugin(Star):
         if is_day:
             when = card.expire.astimezone(GAME_TIMEZONE).strftime("%Y-%m-%d")
             yield event.plain_result(
-                f'✅ {card.name} 已登记为还剩 {card.remaining(now)} 天\n到期日：{when}'
+                f'✅ {card.name} 已登记为还剩 {card.remaining(now)} 天\n'
+                f'到期日：{when}'
             )
             return
         yield event.plain_result(
@@ -1786,16 +1845,22 @@ class GameActivityPlugin(Star):
         now = datetime.now(GAME_TIMEZONE)
         when = card.expire.astimezone(GAME_TIMEZONE).strftime("%Y-%m-%d")
         yield event.plain_result(
-            f'✅ {card.name} 已调整为还剩 {card.remaining(now)} 天\n到期日：{when}'
+            f'✅ {card.name} 已调整为还剩 {card.remaining(now)} 天\n'
+            f'到期日：{when}'
         )
 
-    @filter.button_action(MONTHLY_CARD_BUTTON_ID)
+    # action_id=None = 接住所有按钮点击：一轮里的按钮 id 必须各不相同（QQ 适配器
+    # 会校验），没法像「我已知晓」那样共用一个固定 id，所以在这里按 data 里的 mc
+    # 字段分流；不是月卡按钮就直接返回、不 stop_event，别的处理器照常接。
+    @filter.button_action()
     async def monthly_card_by_button(self, event: AstrMessageEvent):
         """月卡提醒里的「已续1张」与「自定义张数」两个按钮。"""
         data = self._button_data(event)
         if not isinstance(data, dict):
             return
         action = str(data.get("mc") or "")
+        if not action:
+            return
         game_id = str(data.get("g") or "")
         umo = self._self_private_umo(event)
         event.stop_event()

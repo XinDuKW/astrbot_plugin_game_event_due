@@ -197,7 +197,7 @@
         "description": "私聊提醒目标（每行一个）",
         "type": "text",
         "default": "",
-        "hint": "格式为 平台:FriendMessage:QQ号，例如 aiocqhttp:FriendMessage:123456。也可以留空，直接在群里用 /活动私人提醒 @某人 添加。支持换行或逗号分隔。"
+        "hint": "格式为 平台:FriendMessage:QQ号，例如 aiocqhttp:FriendMessage:123456。这里填的目标会在插件启动时补进管理页的紧急提醒列表一次，之后请直接在管理页改；删掉的目标不会因为这里还留着又加回来。平台已经不存在的目标（比如换过适配器）会被自动跳过。也可以留空，直接在群里用 /活动私人提醒 @某人 添加。支持换行或逗号分隔。"
       },
       "trigger_days": {
         "description": "触发档位（剩余不足多少天开始催）",

@@ -24,10 +24,12 @@ from astrbot_plugin_game_event_due.services.urgent_dm_service import (
     normalize_games,
     normalize_targets,
     parse_certification,
+    plan_config_import,
     parse_quiet_hours,
     parse_target_settings,
     private_dm_blocked_hint,
     should_notify_now,
+    split_umo_platform,
     target_settings,
     urgent_activities,
 )
@@ -593,3 +595,45 @@ def test_certification_tip_only_for_known_kinds():
     assert "企业认证" in certification_tip(CERTIFICATION_ENTERPRISE)
     assert certification_tip(CERTIFICATION_UNKNOWN) == ""
     assert certification_tip("whatever") == ""
+
+
+def test_split_umo_platform_takes_first_segment():
+    assert split_umo_platform("Fairy:FriendMessage:123456") == "Fairy"
+    assert split_umo_platform("") == ""
+    assert split_umo_platform("aiocqhttp:GroupMessage:42") == "aiocqhttp"
+
+
+def test_plan_config_import_only_adds_missing_targets():
+    imported, skipped = plan_config_import(
+        ["Fairy:FriendMessage:1", "Ponderer:FriendMessage:2"],
+        {"Fairy:FriendMessage:1"},
+        {"fairy", "ponderer"},
+    )
+    assert imported == ("Ponderer:FriendMessage:2",)
+    assert skipped == ()
+
+
+def test_plan_config_import_skips_dead_platforms():
+    imported, skipped = plan_config_import(
+        ["OldBot:FriendMessage:9", "Fairy:FriendMessage:1"],
+        set(),
+        {"Fairy"},
+    )
+    assert imported == ("Fairy:FriendMessage:1",)
+    assert skipped == ("OldBot:FriendMessage:9",)
+
+
+def test_plan_config_import_is_case_insensitive_on_platform():
+    imported, skipped = plan_config_import(
+        ["fairy:FriendMessage:1"], set(), {"Fairy"}
+    )
+    assert imported == ("fairy:FriendMessage:1",)
+    assert skipped == ()
+
+
+def test_plan_config_import_ignores_junk_entries():
+    imported, skipped = plan_config_import(
+        ["", "  ", "没有平台"], set(), {"Fairy"}
+    )
+    assert imported == ()
+    assert skipped == ("没有平台",)

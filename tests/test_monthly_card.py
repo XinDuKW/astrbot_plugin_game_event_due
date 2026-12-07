@@ -215,7 +215,8 @@ def test_build_renew_reply_reports_new_expiry():
     card = make_card(32)
     text = build_renew_reply(card, NOW, 1, DEFAULT_CARD_DAYS)
     assert "已续 1 张（30 天）" in text
-    assert "还剩 32 天" in text
+    assert "当前剩余 32 天" in text
+    assert "到期日" in text
 
 
 def test_card_entries_are_the_two_buttons():

@@ -41,6 +41,8 @@ SUBSCRIPTIONS_KEY = "game_event_due_subscriptions_v1"
 NOTIFY_STATE_KEY = "game_event_due_notify_state_v1"
 URGENT_DM_KEY = "game_event_due_urgent_dm_v1"
 BIND_CODE_KEY = "game_event_due_bind_code_v1"
+# 配置里的私聊目标只在启动时补进管理列表一次，之后以管理页为准
+URGENT_SEED_KEY = "game_event_due_urgent_seed_v1"
 MONTHLY_CARD_KEY = "game_event_due_monthly_card_v1"
 
 BIND_CODE_TTL_MINUTES = 15
